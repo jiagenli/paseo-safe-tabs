@@ -1,0 +1,18 @@
+{
+  "id": "paseo-safe-tabs",
+  "name": "Safe Tabs",
+  "description": "Close chat tabs without archiving parent sessions or breaking subagent orchestration.",
+  "translations": {
+    "zh-CN": {
+      "name": "安全标签页",
+      "description": "单纯关闭会话窗口而不归档主 Agent，完整保留后台运行与子 Agent 编排关联。"
+    }
+  },
+  "icon": "assets/icon.png",
+  "media": [
+    "assets/preview.png"
+  ],
+  "requirements": {
+    "paseo": ">=0.19.1"
+  }
+}
