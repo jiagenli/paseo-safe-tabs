@@ -1,4 +1,4 @@
-import type { JsonValue } from "@getpaseo/protocol/agent-types";
+import type { PluginAgentSnapshot } from "@getpaseo/plugin";
 import {
   PluginWorkspaceUnavailableError,
   type PluginClientContext,
@@ -6,6 +6,8 @@ import {
   type PluginWorkspaceLayout,
   type PluginWorkspaceLayoutState,
 } from "@getpaseo/plugin/client";
+
+type JsonValue = PluginAgentSnapshot["metadata"][string];
 import { createContext, useContext, useSyncExternalStore } from "react";
 import {
   BLANK_PANEL_ID,

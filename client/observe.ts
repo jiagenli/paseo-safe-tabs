@@ -1,22 +1,47 @@
-import type { OwnedSubscription } from "@getpaseo/client";
-import type { SessionOutboundMessage } from "@getpaseo/protocol/messages";
+import type { PluginClientContext } from "@getpaseo/plugin/client";
 
 const RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000] as const;
 
-export interface SubscribedListResult<TEntry> {
+type AgentsListResult = Awaited<
+  ReturnType<PluginClientContext["paseo"]["agents"]["list"]>
+>;
+type AgentsSubscription = NonNullable<AgentsListResult["subscription"]>;
+type AgentsSubscriptionObserver = Parameters<AgentsSubscription["subscribe"]>[0];
+
+export type PluginRealtimeMessage = Parameters<
+  AgentsSubscriptionObserver["update"]
+>[0];
+
+export interface SubscribedListObserver<TEntry, TUpdate = PluginRealtimeMessage> {
+  snapshot(snapshot: { entries: TEntry[]; subscriptionId: string }): void;
+  update(message: TUpdate): void;
+  error?(error: unknown): void;
+}
+
+export interface SubscribedListHandle<TEntry, TUpdate = PluginRealtimeMessage> {
+  subscribe(observer: SubscribedListObserver<TEntry, TUpdate>): () => void;
+  release(): Promise<void>;
+}
+
+export interface SubscribedListResult<TEntry, TUpdate = PluginRealtimeMessage> {
   readonly entries: readonly TEntry[];
-  readonly subscription?: OwnedSubscription<{ entries: TEntry[] }>;
+  readonly subscription?: SubscribedListHandle<TEntry, TUpdate>;
 }
 
-export interface ObserveListWithRetryOptions<TEntry> {
+export interface ObserveListWithRetryOptions<
+  TEntry,
+  TUpdate = PluginRealtimeMessage,
+> {
   readonly signal: AbortSignal;
-  readonly subscribe: (signal: AbortSignal) => Promise<SubscribedListResult<TEntry>>;
+  readonly subscribe: (
+    signal: AbortSignal,
+  ) => Promise<SubscribedListResult<TEntry, TUpdate>>;
   readonly onSnapshot: (entries: readonly TEntry[]) => void;
-  readonly onUpdate: (message: SessionOutboundMessage) => void;
+  readonly onUpdate: (message: TUpdate) => void;
 }
 
-export function observeListWithRetry<TEntry>(
-  options: ObserveListWithRetryOptions<TEntry>,
+export function observeListWithRetry<TEntry, TUpdate = PluginRealtimeMessage>(
+  options: ObserveListWithRetryOptions<TEntry, TUpdate>,
 ): () => void {
   let disposed = options.signal.aborted;
   let backoffIndex = 0;
