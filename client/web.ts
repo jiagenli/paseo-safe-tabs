@@ -1,6 +1,6 @@
 import { Platform } from "react-native";
 import { PASEO_AGENT_PANEL_ID, QUALIFIED_BLANK_PANEL_ID } from "../shared/constants";
-import type { SafeTabsController } from "./controller";
+import type { SafeTabsController, TabCloseScope } from "./controller";
 
 interface DomRect {
   readonly width: number;
@@ -20,6 +20,7 @@ interface DomElement {
   getClientRects(): ArrayLike<DomRect>;
   appendChild(child: DomElement): void;
   remove(): void;
+  dispatchEvent?(event: unknown): boolean;
 }
 
 interface DomEvent {
@@ -40,7 +41,12 @@ interface DomEvent {
 
 type DomListener = (event: DomEvent) => void;
 
-interface DomDocument {
+interface DomEventTarget {
+  addEventListener(type: string, listener: DomListener, capture?: boolean): void;
+  removeEventListener(type: string, listener: DomListener, capture?: boolean): void;
+}
+
+interface DomDocument extends DomEventTarget {
   readonly head: DomElement | null;
   readonly body: DomElement;
   readonly activeElement: unknown;
@@ -48,26 +54,81 @@ interface DomDocument {
   getElementById(id: string): DomElement | null;
   querySelector(selector: string): DomElement | null;
   querySelectorAll(selector: string): ArrayLike<DomElement>;
-  addEventListener(type: string, listener: DomListener, capture?: boolean): void;
-  removeEventListener(type: string, listener: DomListener, capture?: boolean): void;
+  dispatchEvent?(event: unknown): boolean;
 }
 
 interface DomWindow {
-  readonly location: { readonly pathname: string };
-  readonly navigator: { readonly platform?: string; readonly userAgent?: string };
+  readonly location?: { readonly pathname?: string };
+  readonly navigator?: { readonly platform?: string; readonly userAgent?: string };
+  addEventListener?(type: string, listener: DomListener, capture?: boolean): void;
+  removeEventListener?(type: string, listener: DomListener, capture?: boolean): void;
 }
 
 declare const document: DomDocument;
 declare const window: DomWindow;
+declare const atob: ((encoded: string) => string) | undefined;
+declare const TextDecoder:
+  | {
+      new (): { decode(input?: Uint8Array): string };
+    }
+  | undefined;
+declare const KeyboardEvent:
+  | {
+      new (
+        type: string,
+        init?: {
+          key?: string;
+          code?: string;
+          bubbles?: boolean;
+          cancelable?: boolean;
+        },
+      ): unknown;
+    }
+  | undefined;
+
+type CloseInterceptionIntent =
+  | {
+      readonly kind: "agent-close-button";
+      readonly agentId: string;
+      readonly workspaceHint: string | null;
+    }
+  | {
+      readonly kind: "agent-tab-middle-click";
+      readonly agentId: string;
+      readonly workspaceHint: string | null;
+    }
+  | {
+      readonly kind: "tab-menu-close";
+      readonly workspaceId: string;
+      readonly anchorTabId: string;
+      readonly scope: TabCloseScope;
+    };
 
 const STYLE_ID = "paseo-safe-tabs-style";
 const CLOSE_BTN_PREFIX = "workspace-agent-close-";
 const CLOSE_BTN_SELECTOR = `[data-testid^="${CLOSE_BTN_PREFIX}"]`;
+const AGENT_TAB_PREFIX = "workspace-tab-agent_";
+const AGENT_TAB_SELECTOR = `[data-testid^="${AGENT_TAB_PREFIX}"]`;
+const TAB_MENU_PREFIXES = ["workspace-tab-context-", "workspace-tab-menu-"] as const;
+const TAB_MENU_SELECTOR =
+  '[data-testid^="workspace-tab-context-"], [data-testid^="workspace-tab-menu-"]';
+const TAB_MENU_SUFFIXES: readonly {
+  readonly suffix: string;
+  readonly scope: TabCloseScope;
+}[] = [
+  { suffix: "-close-others", scope: "others" },
+  { suffix: "-close-left", scope: "before" },
+  { suffix: "-close-above", scope: "before" },
+  { suffix: "-close-right", scope: "after" },
+  { suffix: "-close-below", scope: "after" },
+  { suffix: "-close", scope: "single" },
+];
 const SIDEBAR_ROW_PREFIX = "sidebar-workspace-row-";
 const SIDEBAR_ROW_SELECTOR = `[data-testid^="${SIDEBAR_ROW_PREFIX}"]`;
 const SIDEBAR_ROW_TRAILING_SELECTOR =
   '[data-testid^="sidebar-workspace-archive-button-"], [data-testid^="sidebar-workspace-kebab-"], input, textarea, [contenteditable="true"]';
 const BLANK_TAB_TEST_ID = "workspace-tab-plugin_workspace_15_paseo-safe-tabs_5_blank";
+const MIDDLE_CLICK_DEDUP_MS = 300;
 
 let lastActiveWorkspaceId: string | null = null;
 
@@ -88,16 +149,22 @@ function buildStyleSheet(hiddenIds: ReadonlySet<string>): string {
   for (const id of hiddenIds) {
     const escaped = escapeTestIdValue(id);
     rules.push(
-      `[data-testid="workspace-tabs-scroll"] > div > *:has([data-testid="workspace-tab-agent_${escaped}"]) { display: none !important; }`,
+      `[data-testid="workspace-tabs-scroll"] > div > *:has([data-testid="${AGENT_TAB_PREFIX}${escaped}"]) { display: none !important; }`,
     );
   }
   return rules.join("\n");
 }
 
 function isMacPlatform(): boolean {
-  const platform = window.navigator.platform ?? "";
-  const ua = window.navigator.userAgent ?? "";
+  const platform = window.navigator?.platform ?? "";
+  const ua = window.navigator?.userAgent ?? "";
   return /Mac|iPhone|iPad|iPod/i.test(platform) || /Mac OS X/i.test(ua);
+}
+
+function primaryModifierPressed(event: DomEvent, mac: boolean): boolean {
+  return mac
+    ? Boolean(event.metaKey && !event.ctrlKey)
+    : Boolean(event.ctrlKey && !event.metaKey);
 }
 
 function isTerminalFocused(): boolean {
@@ -111,35 +178,222 @@ function isCommandCenterOpen(): boolean {
   return Boolean(input && input.getClientRects().length > 0);
 }
 
-function resolveCurrentWorkspaceId(controller: SafeTabsController): string | null {
-  const pathMatch = /^\/h\/[^/]+\/(?:w|workspace|workspaces)\/([^/?#]+)/.exec(
-    window.location.pathname,
-  );
-  if (pathMatch?.[1]) {
+export function decodePaseoPathSegment(segment: string): string | null {
+  if (!segment) return null;
+  if (segment.startsWith("b64_")) {
+    const encoded = segment.slice(4);
+    if (!encoded || typeof atob !== "function" || typeof TextDecoder === "undefined") {
+      return null;
+    }
     try {
-      const decoded = decodeURIComponent(pathMatch[1]);
-      if (controller.safeLayout(decoded)) return decoded;
+      const base64 = encoded.replace(/-/g, "+").replace(/_/g, "/");
+      const remainder = base64.length % 4;
+      if (remainder === 1) return null;
+      const padded = remainder === 0 ? base64 : `${base64}${"=".repeat(4 - remainder)}`;
+      const binary = atob(padded);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      const decoded = new TextDecoder().decode(bytes);
+      return decoded.length > 0 ? decoded : null;
     } catch {
-      // Fall through to visible tab detection.
+      return null;
+    }
+  }
+  try {
+    const decoded = decodeURIComponent(segment);
+    return decoded.length > 0 ? decoded : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveCurrentWorkspaceId(controller: SafeTabsController): string | null {
+  const pathname = window.location?.pathname ?? "";
+  const pathMatch = /\/h\/[^/]+\/(?:w|workspace|workspaces)\/([^/?#]+)/.exec(pathname);
+  if (pathMatch?.[1]) {
+    const decoded = decodePaseoPathSegment(pathMatch[1]);
+    if (decoded && controller.availableLayout(decoded)) {
+      return decoded;
     }
   }
 
-  const visibleAgentTabs = document.querySelectorAll('[data-testid^="workspace-tab-agent_"]');
+  const visibleAgentTabs = document.querySelectorAll(AGENT_TAB_SELECTOR);
   for (let i = 0; i < visibleAgentTabs.length; i += 1) {
     const el = visibleAgentTabs[i];
     if (!el || el.getClientRects().length === 0) continue;
     const testId = el.getAttribute("data-testid") ?? "";
-    const agentId = testId.slice("workspace-tab-agent_".length);
+    const agentId = testId.slice(AGENT_TAB_PREFIX.length);
     const wsId = controller.getAgent(agentId)?.workspaceId ?? null;
-    if (wsId && controller.safeLayout(wsId)) return wsId;
+    if (wsId && controller.availableLayout(wsId)) return wsId;
   }
 
-  if (lastActiveWorkspaceId && controller.safeLayout(lastActiveWorkspaceId)) {
+  if (lastActiveWorkspaceId && controller.availableLayout(lastActiveWorkspaceId)) {
     return lastActiveWorkspaceId;
   }
 
-  const known = controller.getKnownWorkspaceIds();
-  return known[0] ?? null;
+  const observed = controller.listObservedWorkspaceIds();
+  for (const wsId of observed) {
+    const state = controller.availableLayout(wsId)?.get();
+    if (state && (state.focusedTabId !== null || state.focusedPaneId !== null)) {
+      return wsId;
+    }
+  }
+  for (const wsId of observed) {
+    if (controller.availableLayout(wsId)) {
+      return wsId;
+    }
+  }
+  return null;
+}
+
+function parseTabMenuCloseTestId(
+  testId: string,
+): { readonly anchorTabId: string; readonly scope: TabCloseScope } | null {
+  const matchedPrefix = TAB_MENU_PREFIXES.find((prefix) => testId.startsWith(prefix));
+  if (!matchedPrefix) return null;
+  const rest = testId.slice(matchedPrefix.length);
+  for (const { suffix, scope } of TAB_MENU_SUFFIXES) {
+    if (rest.endsWith(suffix)) {
+      const anchorTabId = rest.slice(0, rest.length - suffix.length);
+      return anchorTabId.length > 0 ? { anchorTabId, scope } : null;
+    }
+  }
+  return null;
+}
+
+function resolveWorkspaceContainingTab(
+  controller: SafeTabsController,
+  anchorTabId: string,
+): string | null {
+  const current = resolveCurrentWorkspaceId(controller);
+  if (current) {
+    const state = controller.availableLayout(current)?.get();
+    if (
+      state &&
+      (state.tabs.some((tab) => tab.id === anchorTabId) ||
+        state.panes.some((pane) => pane.tabIds.includes(anchorTabId)))
+    ) {
+      return current;
+    }
+  }
+  for (const wsId of controller.listObservedWorkspaceIds()) {
+    const state = controller.availableLayout(wsId)?.get();
+    if (
+      state &&
+      (state.tabs.some((tab) => tab.id === anchorTabId) ||
+        state.panes.some((pane) => pane.tabIds.includes(anchorTabId)))
+    ) {
+      return wsId;
+    }
+  }
+  return current;
+}
+
+function resolveTabMenuCloseIntentFromElement(
+  el: DomElement | null,
+  controller: SafeTabsController,
+): Extract<CloseInterceptionIntent, { kind: "tab-menu-close" }> | null {
+  if (!el || typeof el.closest !== "function") return null;
+  const menuItem = el.closest(TAB_MENU_SELECTOR);
+  if (!menuItem) return null;
+  const testId = menuItem.getAttribute("data-testid");
+  if (!testId) return null;
+  const parsed = parseTabMenuCloseTestId(testId);
+  if (!parsed) return null;
+  const workspaceId = resolveWorkspaceContainingTab(controller, parsed.anchorTabId);
+  if (
+    !workspaceId ||
+    !controller.targetsAgentTabInScope(workspaceId, parsed.anchorTabId, parsed.scope)
+  ) {
+    return null;
+  }
+  return {
+    kind: "tab-menu-close",
+    workspaceId,
+    anchorTabId: parsed.anchorTabId,
+    scope: parsed.scope,
+  };
+}
+
+function resolveCloseInterceptionIntent(
+  event: DomEvent,
+  controller: SafeTabsController,
+): CloseInterceptionIntent | null {
+  const el = event.target as DomElement | null;
+  if (!el || typeof el.closest !== "function") return null;
+  const button = event.button ?? 0;
+
+  if (button === 0) {
+    const closeBtn = el.closest(CLOSE_BTN_SELECTOR);
+    if (closeBtn) {
+      const testId = closeBtn.getAttribute("data-testid") ?? "";
+      const agentId = testId.slice(CLOSE_BTN_PREFIX.length);
+      if (agentId.length > 0) {
+        return {
+          kind: "agent-close-button",
+          agentId,
+          workspaceHint: resolveCurrentWorkspaceId(controller),
+        };
+      }
+    }
+
+    return resolveTabMenuCloseIntentFromElement(el, controller);
+  }
+
+  if (button === 1) {
+    const closeBtn = el.closest(CLOSE_BTN_SELECTOR);
+    if (closeBtn) {
+      const closeTestId = closeBtn.getAttribute("data-testid") ?? "";
+      const closeAgentId = closeTestId.slice(CLOSE_BTN_PREFIX.length);
+      if (closeAgentId.length > 0) {
+        return {
+          kind: "agent-tab-middle-click",
+          agentId: closeAgentId,
+          workspaceHint: resolveCurrentWorkspaceId(controller),
+        };
+      }
+      return null;
+    }
+
+    const tabEl = el.closest(AGENT_TAB_SELECTOR);
+    if (tabEl) {
+      const testId = tabEl.getAttribute("data-testid") ?? "";
+      const agentId = testId.slice(AGENT_TAB_PREFIX.length);
+      if (agentId.length > 0) {
+        return {
+          kind: "agent-tab-middle-click",
+          agentId,
+          workspaceHint: resolveCurrentWorkspaceId(controller),
+        };
+      }
+    }
+  }
+
+  return null;
+}
+
+function swallowEvent(event: DomEvent): void {
+  event.preventDefault();
+  event.stopPropagation();
+  event.stopImmediatePropagation?.();
+}
+
+function dismissOpenMenu(): void {
+  if (typeof KeyboardEvent !== "function") return;
+  const escapeEvent = new KeyboardEvent("keydown", {
+    key: "Escape",
+    code: "Escape",
+    bubbles: true,
+    cancelable: true,
+  });
+  const target = (document.activeElement as DomElement | null) ?? document.body;
+  if (typeof target?.dispatchEvent === "function") {
+    target.dispatchEvent(escapeEvent);
+  } else {
+    document.dispatchEvent?.(escapeEvent);
+  }
 }
 
 let activeToast: DomElement | null = null;
@@ -205,37 +459,66 @@ export function installWebTabProtection(
   syncStyles();
   const unsubscribeStore = controller.subscribe(syncStyles);
 
-  const findCloseButtonAgentId = (target: unknown): string | null => {
-    const el = target as DomElement | null;
-    if (!el || typeof el.closest !== "function") return null;
-    const btn = el.closest(CLOSE_BTN_SELECTOR);
-    if (!btn) return null;
-    const testId = btn.getAttribute("data-testid");
-    if (!testId || !testId.startsWith(CLOSE_BTN_PREFIX)) return null;
-    const agentId = testId.slice(CLOSE_BTN_PREFIX.length);
-    return agentId.length > 0 ? agentId : null;
+  let lastMiddleClickHide: { agentId: string; at: number } | null = null;
+
+  const executeMiddleClickHide = (agentId: string, workspaceHint: string | null) => {
+    const now = Date.now();
+    if (
+      lastMiddleClickHide &&
+      lastMiddleClickHide.agentId === agentId &&
+      now - lastMiddleClickHide.at < MIDDLE_CLICK_DEDUP_MS
+    ) {
+      return;
+    }
+    lastMiddleClickHide = { agentId, at: now };
+    void controller.hideAgentById(agentId, { workspaceHint });
   };
 
-  const swallowClosePressStart = (event: DomEvent) => {
-    if (event.button !== undefined && event.button !== 0) return;
-    const agentId = findCloseButtonAgentId(event.target);
-    if (!agentId) return;
-    event.preventDefault();
+  const handlePressStart = (event: DomEvent) => {
+    const intent = resolveCloseInterceptionIntent(event, controller);
+    if (!intent) return;
+    swallowEvent(event);
+  };
+
+  const handlePressEnd = (event: DomEvent) => {
+    const intent = resolveCloseInterceptionIntent(event, controller);
+    if (!intent) return;
+    if (intent.kind === "agent-tab-middle-click") {
+      swallowEvent(event);
+      executeMiddleClickHide(intent.agentId, intent.workspaceHint);
+      return;
+    }
     event.stopPropagation();
     event.stopImmediatePropagation?.();
   };
 
-  const handleCloseClick = (event: DomEvent) => {
-    if (event.button !== undefined && event.button !== 0) return;
-    const agentId = findCloseButtonAgentId(event.target);
-    if (agentId) {
-      event.preventDefault();
-      event.stopPropagation();
-      event.stopImmediatePropagation?.();
-      void controller.hideAgentById(agentId);
+  const handleAuxClick = (event: DomEvent) => {
+    const intent = resolveCloseInterceptionIntent(event, controller);
+    if (intent?.kind !== "agent-tab-middle-click") return;
+    swallowEvent(event);
+    executeMiddleClickHide(intent.agentId, intent.workspaceHint);
+  };
+
+  const handleClick = (event: DomEvent) => {
+    const intent = resolveCloseInterceptionIntent(event, controller);
+    if (intent) {
+      swallowEvent(event);
+      if (intent.kind === "agent-close-button") {
+        void controller.hideAgentById(intent.agentId, {
+          workspaceHint: intent.workspaceHint,
+        });
+      } else if (intent.kind === "tab-menu-close") {
+        controller.hideOrCloseTabsInScope(
+          intent.workspaceId,
+          intent.anchorTabId,
+          intent.scope,
+        );
+        dismissOpenMenu();
+      }
       return;
     }
 
+    if (event.button !== undefined && event.button !== 0) return;
     const el = event.target as DomElement | null;
     if (!el || typeof el.closest !== "function") return;
     if (el.closest(SIDEBAR_ROW_TRAILING_SELECTOR)) return;
@@ -256,22 +539,50 @@ export function installWebTabProtection(
 
   const handleKeyDown = (event: DomEvent) => {
     if (event.isComposing || event.repeat) return;
+
+    if (
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      (event.key === "Enter" || event.key === " ")
+    ) {
+      const menuIntent = resolveTabMenuCloseIntentFromElement(
+        document.activeElement as DomElement | null,
+        controller,
+      );
+      if (menuIntent) {
+        swallowEvent(event);
+        controller.hideOrCloseTabsInScope(
+          menuIntent.workspaceId,
+          menuIntent.anchorTabId,
+          menuIntent.scope,
+        );
+        dismissOpenMenu();
+        return;
+      }
+    }
+
     if (isCommandCenterOpen()) return;
 
     const mac = isMacPlatform();
-    const modPressed = mac
-      ? Boolean(event.metaKey && !event.ctrlKey)
-      : Boolean(event.ctrlKey && !event.metaKey);
-    if (!modPressed || event.altKey) return;
-
     const key = (event.key ?? "").toLowerCase();
     const code = event.code ?? "";
+    const isPrimaryCloseShortcut =
+      primaryModifierPressed(event, mac) &&
+      !event.shiftKey &&
+      !event.altKey &&
+      (key === "w" || code === "KeyW");
+    const isWebCloseShortcut =
+      !event.metaKey &&
+      !event.ctrlKey &&
+      Boolean(event.altKey && event.shiftKey) &&
+      (key === "w" || code === "KeyW");
 
-    if (!event.shiftKey && (key === "w" || code === "KeyW")) {
-      if (!mac && isTerminalFocused()) return;
+    if (isPrimaryCloseShortcut || isWebCloseShortcut) {
+      if (isPrimaryCloseShortcut && !mac && isTerminalFocused()) return;
       const workspaceId = resolveCurrentWorkspaceId(controller);
       if (!workspaceId) return;
-      const layout = controller.safeLayout(workspaceId);
+      const layout = controller.availableLayout(workspaceId);
       if (!layout) return;
 
       const state = layout.get();
@@ -280,16 +591,15 @@ export function installWebTabProtection(
         : null;
       if (!focusedTab) return;
 
-      event.preventDefault();
-      event.stopPropagation();
-      event.stopImmediatePropagation?.();
+      swallowEvent(event);
 
       if (focusedTab.panelId === QUALIFIED_BLANK_PANEL_ID) {
         return;
       }
       if (
         focusedTab.panelId === PASEO_AGENT_PANEL_ID &&
-        typeof focusedTab.params.agentId === "string"
+        typeof focusedTab.params.agentId === "string" &&
+        focusedTab.params.agentId.length > 0
       ) {
         void controller.hideAgentWindow({
           workspaceId,
@@ -303,14 +613,17 @@ export function installWebTabProtection(
       return;
     }
 
-    if (event.shiftKey && (key === "t" || code === "KeyT")) {
+    if (
+      primaryModifierPressed(event, mac) &&
+      Boolean(event.shiftKey) &&
+      !event.altKey &&
+      (key === "t" || code === "KeyT")
+    ) {
       if (!mac && isTerminalFocused()) return;
       const workspaceId = resolveCurrentWorkspaceId(controller);
       if (controller.getHiddenIds().size === 0) return;
 
-      event.preventDefault();
-      event.stopPropagation();
-      event.stopImmediatePropagation?.();
+      swallowEvent(event);
 
       void controller.reopenLastHidden(workspaceId).then((reopened) => {
         if (reopened) {
@@ -320,17 +633,28 @@ export function installWebTabProtection(
     }
   };
 
-  document.addEventListener("pointerdown", swallowClosePressStart, true);
-  document.addEventListener("mousedown", swallowClosePressStart, true);
-  document.addEventListener("click", handleCloseClick, true);
-  document.addEventListener("keydown", handleKeyDown, true);
+  const keydownTarget: DomEventTarget =
+    typeof window !== "undefined" && typeof window.addEventListener === "function"
+      ? (window as DomEventTarget)
+      : document;
+
+  document.addEventListener("pointerdown", handlePressStart, true);
+  document.addEventListener("mousedown", handlePressStart, true);
+  document.addEventListener("pointerup", handlePressEnd, true);
+  document.addEventListener("mouseup", handlePressEnd, true);
+  document.addEventListener("auxclick", handleAuxClick, true);
+  document.addEventListener("click", handleClick, true);
+  keydownTarget.addEventListener("keydown", handleKeyDown, true);
 
   return () => {
     unsubscribeStore();
-    document.removeEventListener("pointerdown", swallowClosePressStart, true);
-    document.removeEventListener("mousedown", swallowClosePressStart, true);
-    document.removeEventListener("click", handleCloseClick, true);
-    document.removeEventListener("keydown", handleKeyDown, true);
+    document.removeEventListener("pointerdown", handlePressStart, true);
+    document.removeEventListener("mousedown", handlePressStart, true);
+    document.removeEventListener("pointerup", handlePressEnd, true);
+    document.removeEventListener("mouseup", handlePressEnd, true);
+    document.removeEventListener("auxclick", handleAuxClick, true);
+    document.removeEventListener("click", handleClick, true);
+    keydownTarget.removeEventListener("keydown", handleKeyDown, true);
     document.getElementById(STYLE_ID)?.remove();
     activeToast?.remove();
     if (activeToastTimer !== null) clearTimeout(activeToastTimer);

@@ -10,6 +10,7 @@ import { WorkspaceSessionsPanel } from "./client/blank-panel";
 import { SafeTabsController, SafeTabsControllerContext } from "./client/controller";
 import { HeaderSessionsPopover } from "./client/header-popover";
 import { messages } from "./client/i18n";
+import { observeListWithRetry } from "./client/observe";
 import { SessionsSidebarView } from "./client/sidebar-view";
 import { installWebTabProtection, showWebToast } from "./client/web";
 
@@ -19,7 +20,7 @@ function contributeWorkspaceHeaderButtons(
   Content: (props: PluginButtonContentProps) => React.JSX.Element,
 ): () => void {
   const buttons = new Map<string, PluginButtonRegistration>();
-  let releaseSubscription: (() => void) | null = null;
+  const lifetime = new AbortController();
   let stopped = false;
 
   const computeLabel = (workspaceId: string): string | undefined => {
@@ -50,7 +51,12 @@ function contributeWorkspaceHeaderButtons(
       buttons.delete(workspace.id);
       return;
     }
-    if (buttons.has(workspace.id)) return;
+    controller.noteWorkspaceId(workspace.id);
+    const existing = buttons.get(workspace.id);
+    if (existing) {
+      existing.update({ label: computeLabel(workspace.id) });
+      return;
+    }
     const reg = client.addHeaderButton({
       id: "safe-tabs-sessions",
       workspaceId: workspace.id,
@@ -69,45 +75,37 @@ function contributeWorkspaceHeaderButtons(
 
   const unsubscribeController = controller.subscribe(syncLabels);
 
-  void client.paseo.workspaces
-    .list({ subscribe: {} })
-    .then(({ entries, subscription }) => {
-      if (stopped) {
-        subscription?.release();
-        return;
+  const stopObservingWorkspaces = observeListWithRetry({
+    signal: lifetime.signal,
+    subscribe: () => client.paseo.workspaces.list({ subscribe: {} }),
+    onSnapshot: (snap) => {
+      const live = new Set(snap.map((ws) => ws.id));
+      for (const id of [...buttons.keys()]) {
+        if (!live.has(id)) {
+          buttons.get(id)?.remove();
+          buttons.delete(id);
+        }
       }
-      releaseSubscription = () => subscription?.release();
-      for (const ws of entries) ensureButton(ws);
-      subscription?.subscribe({
-        snapshot: ({ entries: snap }) => {
-          const live = new Set(snap.map((ws) => ws.id));
-          for (const id of [...buttons.keys()]) {
-            if (!live.has(id)) {
-              buttons.get(id)?.remove();
-              buttons.delete(id);
-            }
-          }
-          for (const ws of snap) ensureButton(ws);
-        },
-        update: (message) => {
-          if (message.type !== "workspace_update") return;
-          const payload = message.payload;
-          if (payload.kind === "remove") {
-            buttons.get(payload.id)?.remove();
-            buttons.delete(payload.id);
-          } else {
-            ensureButton(payload.workspace);
-          }
-        },
-      });
-    })
-    .catch(() => {
-      // Host may reconnect later.
-    });
+      for (const ws of snap) {
+        ensureButton(ws);
+      }
+    },
+    onUpdate: (message) => {
+      if (message.type !== "workspace_update") return;
+      const payload = message.payload;
+      if (payload.kind === "remove") {
+        buttons.get(payload.id)?.remove();
+        buttons.delete(payload.id);
+      } else {
+        ensureButton(payload.workspace);
+      }
+    },
+  });
 
   return () => {
     stopped = true;
-    releaseSubscription?.();
+    lifetime.abort();
+    stopObservingWorkspaces();
     unsubscribeController();
     for (const reg of buttons.values()) {
       reg.remove();

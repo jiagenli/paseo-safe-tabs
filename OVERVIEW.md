@@ -2,7 +2,7 @@ Safe Tabs separates closing a chat tab from archiving an agent session. In Paseo
 
 ## How it works
 
-On desktop and web, pressing the close button on an agent tab, running `/hide`, or pressing <kbd>Cmd+W</kbd> on macOS and <kbd>Ctrl+W</kbd> on Windows and Linux hides that tab chip and records a hidden flag in the agent's metadata. Non-agent tabs such as files, diffs, terminals, and browsers keep their built-in close behavior.
+On desktop and web, Safe Tabs intercepts agent tab close actions from the tab close button, middle-click, the tab context and switcher menus, `/hide`, <kbd>Cmd+W</kbd> on macOS, <kbd>Ctrl+W</kbd> on Windows and Linux, and <kbd>Alt+Shift+W</kbd> on Paseo Web. Each close action hides the tab chip and records a hidden flag in the agent's metadata, while non-agent tabs such as files, diffs, terminals, and browsers keep their built-in close behavior.
 
 When every session tab in a pane is hidden, Safe Tabs opens a session overview panel in that pane. To restore a hidden window:
 
@@ -16,7 +16,7 @@ Archiving stays explicit. Click the archive icon on a workspace row in Paseo's d
 
 Requires Paseo 0.19.1 or later. The interface follows the app language in English and Simplified Chinese.
 
-1. Open **Settings → Shortcuts → Tabs & Panes**, find **Close current tab**, and select **Clear** so <kbd>Cmd+W</kbd> and <kbd>Ctrl+W</kbd> hide agent windows instead of triggering Paseo's built-in archive action.
+1. Paseo stores shortcut overrides locally in each desktop app or browser client and does not sync them across devices through the daemon or Relay. On Paseo Web, the built-in close shortcut is <kbd>Alt+Shift+W</kbd>. On every Mac, PC, or browser client you connect from, open **Settings → Shortcuts → Tabs & Panes**, find **Close current tab**, and select **Clear** so Paseo's boot-time shortcut listener does not archive the session before the plugin receives the key event.
 2. Optional. Clear or rebind **New terminal** if you want <kbd>Cmd+Shift+T</kbd> and <kbd>Ctrl+Shift+T</kbd> to reopen the most recently hidden session window.
 3. Optional. Open **Settings → Sidebar → Sidebar view** and select **Session tree (safe tab close)** if you manage multiple root sessions inside one workspace.
 

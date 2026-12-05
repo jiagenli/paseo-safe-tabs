@@ -10,7 +10,8 @@
   },
   "icon": "assets/icon.png",
   "media": [
-    "assets/preview.png"
+    "assets/preview.png",
+    "assets/layers-popover.png"
   ],
   "requirements": {
     "paseo": ">=0.19.1"

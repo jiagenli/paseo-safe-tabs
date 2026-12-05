@@ -2,7 +2,7 @@
 
 ## 工作方式
 
-在桌面端和网页端，点击 Agent 标签页上的关闭按钮、输入 `/hide`，或按 macOS 上的 <kbd>Cmd+W</kbd>、Windows 和 Linux 上的 <kbd>Ctrl+W</kbd> 时，插件会收起顶部标签芯片，并在该 Agent 的 `metadata` 中记录收起状态。文件、变更对比、终端和内置浏览器标签页保持原有的关闭逻辑。
+在桌面端和网页端，点击 Agent 标签页上的关闭按钮、用鼠标中键点击 Agent 标签页、在标签页右键菜单或切换菜单中选择关闭动作、输入 `/hide`，或按 macOS 上的 <kbd>Cmd+W</kbd>、Windows 和 Linux 上的 <kbd>Ctrl+W</kbd>、Paseo 网页端的 <kbd>Alt+Shift+W</kbd> 时，插件都会收起顶部标签芯片，并在该 Agent 的 `metadata` 中记录收起状态。文件、变更对比、终端和内置浏览器标签页保持原有的关闭逻辑。
 
 当某个分栏内的会话标签全部收起后，插件会在该分栏展示清爽的会话概览面板。恢复已收起窗口的方式包括：
 
@@ -16,7 +16,7 @@
 
 需要 Paseo 0.19.1 或更高版本。界面支持英文和简体中文，自动跟随应用语言。
 
-1. 打开 **Settings → Shortcuts → Tabs & Panes**，找到 **Close current tab** 并点击 **Clear**，使 <kbd>Cmd+W</kbd> 与 <kbd>Ctrl+W</kbd> 走纯收起窗口逻辑，不再触发内置归档。
+1. Paseo 将快捷键覆盖配置保存在各个桌面客户端或浏览器的本地存储中，不会通过 daemon 或 Relay 跨设备同步，且 Paseo 网页端的默认关闭快捷键为 <kbd>Alt+Shift+W</kbd>。请在每一台连接的 Mac、PC 或浏览器客户端中打开 **Settings → Shortcuts → Tabs & Panes**，找到 **Close current tab** 并点击 **Clear**，避免 Paseo 启动时注册的快捷键监听在插件收到按键事件前归档会话。
 2. 可选：若希望用 <kbd>Cmd+Shift+T</kbd> 或 <kbd>Ctrl+Shift+T</kbd> 恢复最近收起的会话窗口，可将同分组下的 **New terminal** 清除或改绑到其他按键。
 3. 可选：若你在单个工作区内并行开启多个主会话，可在 **Settings → Sidebar → Sidebar view** 中切换到 **会话树（窗口与归档分离）**。
 
