@@ -24,13 +24,7 @@ function contributeWorkspaceHeaderButtons(
   let stopped = false;
 
   const computeLabel = (workspaceId: string): string | undefined => {
-    let hiddenCount = 0;
-    for (const id of controller.getHiddenIds()) {
-      const record = controller.getAgent(id);
-      if (record && !record.archivedAt && record.workspaceId === workspaceId) {
-        hiddenCount += 1;
-      }
-    }
+    const hiddenCount = controller.countHiddenInWorkspace(workspaceId);
     return hiddenCount > 0 ? String(hiddenCount) : undefined;
   };
 

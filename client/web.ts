@@ -104,7 +104,8 @@ type CloseInterceptionIntent =
       readonly scope: TabCloseScope;
     };
 
-const STYLE_ID = "paseo-safe-tabs-style";
+const STYLE_ATTR = "data-paseo-safe-tabs-style";
+let nextStyleInstanceId = 1;
 const CLOSE_BTN_PREFIX = "workspace-agent-close-";
 const CLOSE_BTN_SELECTOR = `[data-testid^="${CLOSE_BTN_PREFIX}"]`;
 const AGENT_TAB_PREFIX = "workspace-tab-agent_";
@@ -149,7 +150,7 @@ function buildStyleSheet(hiddenIds: ReadonlySet<string>): string {
   for (const id of hiddenIds) {
     const escaped = escapeTestIdValue(id);
     rules.push(
-      `[data-testid="workspace-tabs-scroll"] > div > *:has([data-testid="${AGENT_TAB_PREFIX}${escaped}"]) { display: none !important; }`,
+      `[data-testid="workspace-tabs-scroll"] > div > *:has([data-testid="${AGENT_TAB_PREFIX}${escaped}"]:not([aria-selected="true"])) { display: none !important; }`,
     );
   }
   return rules.join("\n");
@@ -209,14 +210,37 @@ export function decodePaseoPathSegment(segment: string): string | null {
   }
 }
 
-function resolveCurrentWorkspaceId(controller: SafeTabsController): string | null {
+function parseWorkspaceRouteSegment(): string | null {
   const pathname = window.location?.pathname ?? "";
   const pathMatch = /\/h\/[^/]+\/(?:w|workspace|workspaces)\/([^/?#]+)/.exec(pathname);
-  if (pathMatch?.[1]) {
-    const decoded = decodePaseoPathSegment(pathMatch[1]);
-    if (decoded && controller.availableLayout(decoded)) {
-      return decoded;
+  if (!pathMatch?.[1]) return null;
+  return decodePaseoPathSegment(pathMatch[1]);
+}
+
+function isViewingForeignHostRoute(controller: SafeTabsController): boolean {
+  const routeWorkspaceId = parseWorkspaceRouteSegment();
+  if (routeWorkspaceId !== null) {
+    return controller.availableLayout(routeWorkspaceId) === null;
+  }
+  const pathname = window.location?.pathname ?? "";
+  const agentMatch = /\/h\/[^/]+\/agent\/([^/?#]+)/.exec(pathname);
+  if (agentMatch?.[1]) {
+    const routeAgentId = decodePaseoPathSegment(agentMatch[1]);
+    if (routeAgentId && !controller.canManageAgent(routeAgentId)) {
+      return true;
     }
+  }
+  return false;
+}
+
+function resolveCurrentWorkspaceId(controller: SafeTabsController): string | null {
+  const routeWorkspaceId = parseWorkspaceRouteSegment();
+  if (routeWorkspaceId !== null) {
+    return controller.availableLayout(routeWorkspaceId) ? routeWorkspaceId : null;
+  }
+
+  if (isViewingForeignHostRoute(controller)) {
+    return null;
   }
 
   const visibleAgentTabs = document.querySelectorAll(AGENT_TAB_SELECTOR);
@@ -278,6 +302,9 @@ function resolveWorkspaceContainingTab(
       return current;
     }
   }
+  if (isViewingForeignHostRoute(controller)) {
+    return null;
+  }
   for (const wsId of controller.listObservedWorkspaceIds()) {
     const state = controller.availableLayout(wsId)?.get();
     if (
@@ -288,7 +315,7 @@ function resolveWorkspaceContainingTab(
       return wsId;
     }
   }
-  return current;
+  return null;
 }
 
 function resolveTabMenuCloseIntentFromElement(
@@ -330,13 +357,15 @@ function resolveCloseInterceptionIntent(
     if (closeBtn) {
       const testId = closeBtn.getAttribute("data-testid") ?? "";
       const agentId = testId.slice(CLOSE_BTN_PREFIX.length);
-      if (agentId.length > 0) {
+      const workspaceHint = resolveCurrentWorkspaceId(controller);
+      if (agentId.length > 0 && controller.canManageAgent(agentId, workspaceHint)) {
         return {
           kind: "agent-close-button",
           agentId,
-          workspaceHint: resolveCurrentWorkspaceId(controller),
+          workspaceHint,
         };
       }
+      return null;
     }
 
     return resolveTabMenuCloseIntentFromElement(el, controller);
@@ -347,11 +376,12 @@ function resolveCloseInterceptionIntent(
     if (closeBtn) {
       const closeTestId = closeBtn.getAttribute("data-testid") ?? "";
       const closeAgentId = closeTestId.slice(CLOSE_BTN_PREFIX.length);
-      if (closeAgentId.length > 0) {
+      const workspaceHint = resolveCurrentWorkspaceId(controller);
+      if (closeAgentId.length > 0 && controller.canManageAgent(closeAgentId, workspaceHint)) {
         return {
           kind: "agent-tab-middle-click",
           agentId: closeAgentId,
-          workspaceHint: resolveCurrentWorkspaceId(controller),
+          workspaceHint,
         };
       }
       return null;
@@ -361,11 +391,12 @@ function resolveCloseInterceptionIntent(
     if (tabEl) {
       const testId = tabEl.getAttribute("data-testid") ?? "";
       const agentId = testId.slice(AGENT_TAB_PREFIX.length);
-      if (agentId.length > 0) {
+      const workspaceHint = resolveCurrentWorkspaceId(controller);
+      if (agentId.length > 0 && controller.canManageAgent(agentId, workspaceHint)) {
         return {
           kind: "agent-tab-middle-click",
           agentId,
-          workspaceHint: resolveCurrentWorkspaceId(controller),
+          workspaceHint,
         };
       }
     }
@@ -442,12 +473,21 @@ export function installWebTabProtection(
     return () => {};
   }
 
+  const instanceStyleId = `paseo-safe-tabs-style-${nextStyleInstanceId++}`;
+  let styleElement: DomElement | null = null;
+
   const ensureStyleElement = (): DomElement => {
-    const existing = document.getElementById(STYLE_ID);
-    if (existing) return existing;
+    if (styleElement && styleElement.parentElement) return styleElement;
+    const existing = document.getElementById(instanceStyleId);
+    if (existing) {
+      styleElement = existing;
+      return existing;
+    }
     const style = document.createElement("style");
-    style.id = STYLE_ID;
+    style.id = instanceStyleId;
+    style.setAttribute(STYLE_ATTR, "true");
     (document.head ?? document.body).appendChild(style);
+    styleElement = style;
     return style;
   };
 
@@ -471,7 +511,9 @@ export function installWebTabProtection(
       return;
     }
     lastMiddleClickHide = { agentId, at: now };
-    void controller.hideAgentById(agentId, { workspaceHint });
+    void controller.hideAgentById(agentId, { workspaceHint }).catch((err: unknown) => {
+      console.warn("[paseo-safe-tabs] Middle-click hide failed:", err);
+    });
   };
 
   const handlePressStart = (event: DomEvent) => {
@@ -504,9 +546,13 @@ export function installWebTabProtection(
     if (intent) {
       swallowEvent(event);
       if (intent.kind === "agent-close-button") {
-        void controller.hideAgentById(intent.agentId, {
-          workspaceHint: intent.workspaceHint,
-        });
+        void controller
+          .hideAgentById(intent.agentId, {
+            workspaceHint: intent.workspaceHint,
+          })
+          .catch((err: unknown) => {
+            console.warn("[paseo-safe-tabs] Close-button hide failed:", err);
+          });
       } else if (intent.kind === "tab-menu-close") {
         controller.hideOrCloseTabsInScope(
           intent.workspaceId,
@@ -601,11 +647,15 @@ export function installWebTabProtection(
         typeof focusedTab.params.agentId === "string" &&
         focusedTab.params.agentId.length > 0
       ) {
-        void controller.hideAgentWindow({
-          workspaceId,
-          agentId: focusedTab.params.agentId,
-          paneId: focusedTab.paneId,
-        });
+        void controller
+          .hideAgentWindow({
+            workspaceId,
+            agentId: focusedTab.params.agentId,
+            paneId: focusedTab.paneId,
+          })
+          .catch((err: unknown) => {
+            console.warn("[paseo-safe-tabs] Shortcut hide failed:", err);
+          });
         return;
       }
 
@@ -620,8 +670,9 @@ export function installWebTabProtection(
       (key === "t" || code === "KeyT")
     ) {
       if (!mac && isTerminalFocused()) return;
+      if (isViewingForeignHostRoute(controller)) return;
       const workspaceId = resolveCurrentWorkspaceId(controller);
-      if (controller.getHiddenIds().size === 0) return;
+      if (!controller.hasHiddenSessions()) return;
 
       swallowEvent(event);
 
@@ -633,29 +684,30 @@ export function installWebTabProtection(
     }
   };
 
-  const keydownTarget: DomEventTarget =
+  const captureTarget: DomEventTarget =
     typeof window !== "undefined" && typeof window.addEventListener === "function"
       ? (window as DomEventTarget)
       : document;
 
-  document.addEventListener("pointerdown", handlePressStart, true);
-  document.addEventListener("mousedown", handlePressStart, true);
-  document.addEventListener("pointerup", handlePressEnd, true);
-  document.addEventListener("mouseup", handlePressEnd, true);
-  document.addEventListener("auxclick", handleAuxClick, true);
-  document.addEventListener("click", handleClick, true);
-  keydownTarget.addEventListener("keydown", handleKeyDown, true);
+  captureTarget.addEventListener("pointerdown", handlePressStart, true);
+  captureTarget.addEventListener("mousedown", handlePressStart, true);
+  captureTarget.addEventListener("pointerup", handlePressEnd, true);
+  captureTarget.addEventListener("mouseup", handlePressEnd, true);
+  captureTarget.addEventListener("auxclick", handleAuxClick, true);
+  captureTarget.addEventListener("click", handleClick, true);
+  captureTarget.addEventListener("keydown", handleKeyDown, true);
 
   return () => {
     unsubscribeStore();
-    document.removeEventListener("pointerdown", handlePressStart, true);
-    document.removeEventListener("mousedown", handlePressStart, true);
-    document.removeEventListener("pointerup", handlePressEnd, true);
-    document.removeEventListener("mouseup", handlePressEnd, true);
-    document.removeEventListener("auxclick", handleAuxClick, true);
-    document.removeEventListener("click", handleClick, true);
-    keydownTarget.removeEventListener("keydown", handleKeyDown, true);
-    document.getElementById(STYLE_ID)?.remove();
+    captureTarget.removeEventListener("pointerdown", handlePressStart, true);
+    captureTarget.removeEventListener("mousedown", handlePressStart, true);
+    captureTarget.removeEventListener("pointerup", handlePressEnd, true);
+    captureTarget.removeEventListener("mouseup", handlePressEnd, true);
+    captureTarget.removeEventListener("auxclick", handleAuxClick, true);
+    captureTarget.removeEventListener("click", handleClick, true);
+    captureTarget.removeEventListener("keydown", handleKeyDown, true);
+    styleElement?.remove();
+    styleElement = null;
     activeToast?.remove();
     if (activeToastTimer !== null) clearTimeout(activeToastTimer);
   };
