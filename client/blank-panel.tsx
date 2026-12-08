@@ -3,14 +3,12 @@ import {
   useAgents,
   useTranslation,
   useWorkspace,
-  useWorkspaceLayout,
   type AgentRef,
   type PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
 import { Icon, ProviderIcon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useEffect } from "react";
 import { Pressable, Text, View } from "react-native";
-import { PASEO_AGENT_PANEL_ID } from "../shared/constants";
 import { useHiddenAgentIds, useSafeTabsController } from "./controller";
 import { messages } from "./i18n";
 import { reportActiveWorkspaceId } from "./web";
@@ -92,13 +90,11 @@ export function WorkspaceSessionsPanel({
   host,
   theme,
   layout,
-  tab,
 }: PluginWorkspacePanelProps) {
   const { t } = useTranslation(messages);
   const controller = useSafeTabsController();
   const workspace = useWorkspace(workspaceId);
   const hiddenIds = useHiddenAgentIds();
-  const layoutState = useWorkspaceLayout(workspaceId, (state) => state);
   const rootAgents = useAgents({
     hosts: [host.id],
     where: (item) =>
@@ -110,31 +106,8 @@ export function WorkspaceSessionsPanel({
 
   useEffect(() => {
     reportActiveWorkspaceId(workspaceId);
-  }, [workspaceId]);
-
-  const unhiddenSiblingAgentId = (() => {
-    const selfTab = layoutState.tabs.find((candidate) => candidate.id === tab.id);
-    if (!selfTab) return null;
-    for (const sibling of layoutState.tabs) {
-      if (sibling.id === tab.id || sibling.paneId !== selfTab.paneId) continue;
-      if (
-        sibling.panelId === PASEO_AGENT_PANEL_ID &&
-        typeof sibling.params.agentId === "string" &&
-        !hiddenIds.has(sibling.params.agentId)
-      ) {
-        return sibling.params.agentId;
-      }
-    }
-    return null;
-  })();
-
-  useEffect(() => {
-    if (!unhiddenSiblingAgentId) return;
-    void controller.showAgentWindow({
-      workspaceId,
-      agentId: unhiddenSiblingAgentId,
-    });
-  }, [controller, unhiddenSiblingAgentId, workspaceId]);
+    controller.noteWorkspaceId(workspaceId);
+  }, [controller, workspaceId]);
 
   return (
     <View

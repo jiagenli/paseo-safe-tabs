@@ -16,6 +16,18 @@ import {
   PASEO_AGENT_PANEL_ID,
   QUALIFIED_BLANK_PANEL_ID,
 } from "../shared/constants";
+import {
+  captureLayoutFocusSnapshot,
+  pickVisibleSiblingTab,
+  planBlankClosures,
+  planWorkspaceReconcile,
+  type BlankTabResolution,
+  resolveAgentVisibility,
+  tabAgentId,
+  type AgentVisibility,
+  type ReconcileTrigger,
+  type WorkspaceSyncState,
+} from "./layout-policy";
 import { observeListWithRetry } from "./observe";
 
 export type TabCloseScope = "single" | "others" | "before" | "after";
@@ -49,10 +61,9 @@ function readMetadataHiddenAt(
   return typeof raw === "number" && Number.isFinite(raw) ? raw : 1;
 }
 
-function tabAgentId(tab: PluginLayoutTab): string | null {
-  if (tab.panelId !== PASEO_AGENT_PANEL_ID) return null;
-  const id = tab.params.agentId;
-  return typeof id === "string" && id.length > 0 ? id : null;
+interface WorkspaceWatchEntry {
+  readonly unsubscribe: () => void;
+  syncState: WorkspaceSyncState;
 }
 
 function runSafeLayoutAction<T>(
@@ -141,16 +152,18 @@ export class SafeTabsController {
   private readonly agents = new Map<string, ObservedAgentRecord>();
   private readonly knownWorkspaceByAgentId = new Map<string, string>();
   private readonly workspaceIds = new Set<string>();
-  private readonly watchedWorkspaces = new Map<string, () => void>();
+  private readonly workspaceEntries = new Map<string, WorkspaceWatchEntry>();
   private readonly overrides = new Map<string, PendingOverride>();
   private readonly recentlyHiddenAt = new Map<string, number>();
   private readonly postHideGuardTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  private readonly pendingClosingTabsUntil = new Map<string, number>();
+  private readonly pendingRevealTimers = new Map<string, ReturnType<typeof setTimeout>[]>();
+  private readonly pendingClosingTabsUntil = new Map<string, Map<string, number>>();
   private readonly listeners = new Set<() => void>();
   private readonly lifetime = new AbortController();
   private releaseAgentSubscription: (() => void) | null = null;
   private overrideSweepTimer: ReturnType<typeof setTimeout> | null = null;
   private suppressLayoutReconcileDepth = 0;
+  private snapshotReady = false;
   private hiddenSnapshot: ReadonlySet<string> = new Set();
   private stopped = false;
 
@@ -167,6 +180,10 @@ export class SafeTabsController {
   };
 
   readonly getHiddenIds = (): ReadonlySet<string> => this.hiddenSnapshot;
+
+  isSnapshotReady(): boolean {
+    return this.snapshotReady;
+  }
 
   isHidden(agentId: string): boolean {
     return this.hiddenSnapshot.has(agentId);
@@ -221,14 +238,16 @@ export class SafeTabsController {
     return [...this.workspaceIds];
   }
 
-  getKnownWorkspaceIds(): readonly string[] {
-    return this.listObservedWorkspaceIds();
-  }
-
   noteWorkspaceId(workspaceId: string): void {
     if (!workspaceId || this.stopped) return;
     this.workspaceIds.add(workspaceId);
     this.ensureWorkspaceWatched(workspaceId);
+    if (this.snapshotReady) {
+      const entry = this.workspaceEntries.get(workspaceId);
+      if (!entry || entry.syncState.kind === "awaiting-sync") {
+        this.reconcileWorkspace(workspaceId, "server-sync");
+      }
+    }
   }
 
   resolveWorkspaceIdFromKey(workspaceKey: string): string | null {
@@ -296,7 +315,7 @@ export class SafeTabsController {
     }
   }
 
-  safeLayout(workspaceId: string): PluginWorkspaceLayout | null {
+  private safeLayout(workspaceId: string): PluginWorkspaceLayout | null {
     if (!workspaceId) return null;
     try {
       const layout = this.client.workspaceLayout(workspaceId);
@@ -420,6 +439,7 @@ export class SafeTabsController {
     const newlyHiddenIds: string[] = [];
 
     for (const agentId of uniqueAgentIds) {
+      this.clearPendingRevealTimers(agentId);
       if (workspaceId) {
         this.knownWorkspaceByAgentId.set(agentId, workspaceId);
       }
@@ -452,7 +472,7 @@ export class SafeTabsController {
 
     if (input.closingNonAgentTabIds) {
       for (const tabId of input.closingNonAgentTabIds) {
-        this.pendingClosingTabsUntil.set(tabId, now + CLOSING_TAB_TTL_MS);
+        this.markTabPendingClose(workspaceId, tabId);
       }
     }
 
@@ -474,6 +494,9 @@ export class SafeTabsController {
       } finally {
         this.suppressLayoutReconcileDepth -= 1;
       }
+      if (defocused) {
+        this.refreshSyncedWorkspaceBaseline(workspaceId, layout);
+      }
 
       if (!defocused) {
         for (const agentId of uniqueAgentIds) {
@@ -492,7 +515,7 @@ export class SafeTabsController {
         }
         if (input.closingNonAgentTabIds) {
           for (const tabId of input.closingNonAgentTabIds) {
-            this.pendingClosingTabsUntil.delete(tabId);
+            this.pendingClosingTabsUntil.get(workspaceId)?.delete(tabId);
           }
         }
         this.recomputeSnapshot();
@@ -537,8 +560,10 @@ export class SafeTabsController {
       this.hiddenSnapshot.has(agentId) ||
       existingOverride?.hidden === true ||
       readMetadataHiddenAt(existingRecord?.metadata) !== null;
+    const mayBeHiddenOnServer = wasHidden || !this.snapshotReady;
 
     this.clearPostHideGuardTimer(agentId);
+    this.clearPendingRevealTimers(agentId);
     this.recentlyHiddenAt.delete(agentId);
 
     if (workspaceId) {
@@ -546,7 +571,7 @@ export class SafeTabsController {
       this.knownWorkspaceByAgentId.set(agentId, workspaceId);
     }
 
-    if (wasHidden) {
+    if (mayBeHiddenOnServer) {
       this.overrides.set(agentId, {
         hidden: false,
         hiddenAt: 0,
@@ -561,8 +586,9 @@ export class SafeTabsController {
       navigate();
     }
 
+    const explicitlyRevealed = new Set([agentId]);
     const revealInLayout = () => {
-      if (this.stopped) return;
+      if (this.stopped || this.isHidden(agentId)) return;
       const layout = this.availableLayout(workspaceId);
       if (!layout) {
         this.ensureWorkspaceWatched(workspaceId);
@@ -605,17 +631,27 @@ export class SafeTabsController {
             }
           }
         }
-        this.closeBlankPlaceholderTabs(layout);
+        this.closeBlankPlaceholderTabs(layout, planBlankClosures({
+          layoutState: layout.get(),
+          explicitlyRevealedAgentIds: explicitlyRevealed,
+          getAgentVisibility: (id) => this.resolveVisibility(id),
+          isTabPendingClose: (id) => this.isTabPendingClose(workspaceId, id),
+        }));
       } finally {
         this.suppressLayoutReconcileDepth -= 1;
       }
+      this.refreshSyncedWorkspaceBaseline(workspaceId, layout);
     };
 
     revealInLayout();
-    setTimeout(revealInLayout, 50);
-    setTimeout(revealInLayout, 180);
+    const timer50 = setTimeout(revealInLayout, 50);
+    const timer180 = setTimeout(() => {
+      this.pendingRevealTimers.delete(agentId);
+      revealInLayout();
+    }, 180);
+    this.pendingRevealTimers.set(agentId, [timer50, timer180]);
 
-    if (!wasHidden) return;
+    if (!mayBeHiddenOnServer) return;
 
     await this.persistHiddenMetadata(agentId, false, {
       [HIDDEN_METADATA_KEY]: null,
@@ -677,13 +713,19 @@ export class SafeTabsController {
       clearTimeout(timer);
     }
     this.postHideGuardTimers.clear();
+    for (const timers of this.pendingRevealTimers.values()) {
+      for (const timer of timers) {
+        clearTimeout(timer);
+      }
+    }
+    this.pendingRevealTimers.clear();
     this.pendingClosingTabsUntil.clear();
     this.releaseAgentSubscription?.();
     this.releaseAgentSubscription = null;
-    for (const unsub of this.watchedWorkspaces.values()) {
-      unsub();
+    for (const entry of this.workspaceEntries.values()) {
+      entry.unsubscribe();
     }
-    this.watchedWorkspaces.clear();
+    this.workspaceEntries.clear();
     this.listeners.clear();
   }
 
@@ -705,172 +747,117 @@ export class SafeTabsController {
     return null;
   }
 
-  private isTabPendingClose(tabId: string): boolean {
-    const until = this.pendingClosingTabsUntil.get(tabId);
-    if (until === undefined) return false;
-    if (until <= Date.now()) {
-      this.pendingClosingTabsUntil.delete(tabId);
-      return false;
+  private markTabPendingClose(workspaceId: string, tabId: string): void {
+    let pending = this.pendingClosingTabsUntil.get(workspaceId);
+    if (!pending) {
+      pending = new Map();
+      this.pendingClosingTabsUntil.set(workspaceId, pending);
     }
-    return true;
+    pending.set(tabId, Date.now() + CLOSING_TAB_TTL_MS);
   }
 
-  private isAgentMarkedHiddenOrClosing(
-    agentId: string,
-    closingAgentIds: ReadonlySet<string>,
-  ): boolean {
-    if (closingAgentIds.has(agentId)) return true;
-    if (this.hiddenSnapshot.has(agentId)) return true;
-    const override = this.overrides.get(agentId);
-    if (override && (override.inFlight || override.expiresAt > Date.now())) {
-      return override.hidden;
+  private isTabPendingClose(workspaceId: string, tabId: string): boolean {
+    return (this.pendingClosingTabsUntil.get(workspaceId)?.get(tabId) ?? 0) > Date.now();
+  }
+
+  private prunePendingCloses(workspaceId: string, state: PluginWorkspaceLayoutState): void {
+    const pending = this.pendingClosingTabsUntil.get(workspaceId);
+    if (!pending) return;
+    for (const [id, until] of pending) {
+      if (until <= Date.now() || !state.tabs.some((tab) => tab.id === id)) pending.delete(id);
     }
-    return false;
+    if (pending.size === 0) this.pendingClosingTabsUntil.delete(workspaceId);
+  }
+
+  private resolveVisibility(agentId: string): AgentVisibility {
+    const record = this.agents.get(agentId);
+    const override = this.overrides.get(agentId);
+    return resolveAgentVisibility({
+      agentId,
+      snapshotReady: this.snapshotReady,
+      archived: record?.archivedAt != null,
+      hasActiveRecord: record !== undefined,
+      metadataHiddenAt: readMetadataHiddenAt(record?.metadata),
+      activeOverride: override && (override.inFlight || override.expiresAt > Date.now())
+        ? override : null,
+    });
   }
 
   private defocusHiddenAgentTabs(
     layout: PluginWorkspaceLayout,
     closingAgentIds: ReadonlySet<string>,
-    options?: {
-      paneHint?: string | null;
-      closingTabIds?: ReadonlySet<string>;
-    },
+    options?: { paneHint?: string | null; closingTabIds?: ReadonlySet<string> },
   ): boolean {
     const state = layout.get();
-    const paneHint = options?.paneHint ?? null;
-    const closingTabIds = options?.closingTabIds ?? new Set<string>();
+    const closingTab = (tab: PluginLayoutTab) => {
+      const id = tabAgentId(tab);
+      return (id !== null && closingAgentIds.has(id)) ||
+        options?.closingTabIds?.has(tab.id) || this.isTabPendingClose(layout.workspaceId, tab.id);
+    };
+    const visible = (tab: PluginLayoutTab) => {
+      if (closingTab(tab) || tab.panelId === QUALIFIED_BLANK_PANEL_ID) return false;
+      const id = tabAgentId(tab);
+      if (id === null) return true;
+      const visibility = this.resolveVisibility(id);
+      return visibility.kind === "visible" ||
+        (!this.snapshotReady && visibility.kind === "unknown" && !this.agents.get(id)?.archivedAt);
+    };
 
-    const matchingTabs = state.tabs.filter((tab) => {
-      const aid = tabAgentId(tab);
-      return aid !== null && closingAgentIds.has(aid);
-    });
-
-    if (matchingTabs.length === 0) {
-      return true;
-    }
-
-    const affectedPaneIds = new Set<string>();
-    for (const tab of matchingTabs) {
-      if (tab.paneId) {
-        affectedPaneIds.add(tab.paneId);
+    const moveFocus = (paneId: string | null, tabs: readonly PluginLayoutTab[], anchor: number) => {
+      const sibling = pickVisibleSiblingTab({ orderedTabs: tabs, anchorIndex: anchor, isVisibleCandidate: visible });
+      const target = sibling ?? tabs.find((tab) => tab.panelId === QUALIFIED_BLANK_PANEL_ID && !closingTab(tab));
+      if (target) {
+        runSafeLayoutAction("focus-sibling-tab", () => layout.focus(target.id));
+        const after = layout.get();
+        if (after.focusedTabId === target.id ||
+          after.panes.some((pane) => pane.id === paneId && pane.activeTabId === target.id)) return;
       }
-    }
-    if (affectedPaneIds.size === 0) {
-      const fallbackPaneId = paneHint ?? state.focusedPaneId;
-      if (fallbackPaneId) {
-        affectedPaneIds.add(fallbackPaneId);
-      }
-    }
-
-    if (affectedPaneIds.size === 0) {
-      const opened = runSafeLayoutAction("open-blank-no-pane", () =>
-        layout.open({ panelId: BLANK_PANEL_ID }, { intent: "reveal" }),
+      let opened = runSafeLayoutAction("open-blank", () =>
+        layout.open({ panelId: BLANK_PANEL_ID }, paneId
+          ? { placement: { type: "pane", paneId }, intent: "reveal" }
+          : { intent: "reveal" }),
       );
-      if (opened.ok) {
-        runSafeLayoutAction("focus-blank-no-pane", () => {
-          layout.focus(opened.value.tabId);
-        });
+      if (!opened.ok && !opened.unavailable && paneId) {
+        opened = runSafeLayoutAction("open-blank-default", () =>
+          layout.open({ panelId: BLANK_PANEL_ID }, { intent: "reveal" }),
+        );
       }
-      return this.verifyMainPanesDefocused(layout, closingAgentIds);
-    }
+      if (opened.ok) {
+        const { tabId } = opened.value;
+        runSafeLayoutAction("focus-blank-tab", () => layout.focus(tabId));
+      }
+    };
 
     const tabsById = new Map(state.tabs.map((tab) => [tab.id, tab]));
-
-    for (const targetPaneId of affectedPaneIds) {
-      const pane = state.panes.find((candidate) => candidate.id === targetPaneId);
-      if (!pane) continue;
-
-      const activeTab = pane.activeTabId ? tabsById.get(pane.activeTabId) : undefined;
-      const activeAgentId = activeTab ? tabAgentId(activeTab) : null;
-      const activeRemainsVisible =
-        activeTab !== undefined &&
-        !closingTabIds.has(activeTab.id) &&
-        !this.isTabPendingClose(activeTab.id) &&
-        activeTab.panelId !== QUALIFIED_BLANK_PANEL_ID &&
-        (activeAgentId === null ||
-          !this.isAgentMarkedHiddenOrClosing(activeAgentId, closingAgentIds));
-
-      if (activeRemainsVisible) {
-        continue;
-      }
-
-      const orderedTabs = pane.tabIds
-        .map((id) => tabsById.get(id))
+    for (const pane of state.panes) {
+      if (pane.kind !== "main" || !pane.activeTabId) continue;
+      const active = tabsById.get(pane.activeTabId);
+      if (!active || !closingTab(active)) continue;
+      const orderedTabs = pane.tabIds.map((id) => tabsById.get(id))
         .filter((tab): tab is PluginLayoutTab => tab !== undefined);
-
-      const firstClosingIndex = orderedTabs.findIndex((tab) => {
-        const aid = tabAgentId(tab);
-        return (
-          (aid !== null && closingAgentIds.has(aid)) ||
-          closingTabIds.has(tab.id) ||
-          this.isTabPendingClose(tab.id)
-        );
-      });
-
-      const visibleCandidates = orderedTabs.filter((tab) => {
-        if (closingTabIds.has(tab.id) || this.isTabPendingClose(tab.id)) return false;
-        if (tab.panelId === QUALIFIED_BLANK_PANEL_ID) return false;
-        const candidateAgentId = tabAgentId(tab);
-        return (
-          candidateAgentId === null ||
-          !this.isAgentMarkedHiddenOrClosing(candidateAgentId, closingAgentIds)
-        );
-      });
-
-      let switchedToSibling = false;
-      if (visibleCandidates.length > 0) {
-        const preferred =
-          firstClosingIndex > 0
-            ? (orderedTabs
-                .slice(0, firstClosingIndex)
-                .reverse()
-                .find((tab) => visibleCandidates.some((v) => v.id === tab.id)) ??
-              visibleCandidates[0])
-            : visibleCandidates[0];
-        if (preferred) {
-          const focused = runSafeLayoutAction("focus-sibling-tab", () => {
-            layout.focus(preferred.id);
-          });
-          if (focused.ok) {
-            const refreshedPane = layout
-              .get()
-              .panes.find((candidate) => candidate.id === pane.id);
-            if (refreshedPane?.activeTabId === preferred.id) {
-              switchedToSibling = true;
-              this.closeBlankPlaceholderTabs(layout, pane.id);
-            }
-          }
-        }
-      }
-
-      if (!switchedToSibling && pane.kind === "main") {
-        let opened = runSafeLayoutAction("open-blank-in-pane", () =>
-          layout.open(
-            { panelId: BLANK_PANEL_ID },
-            { placement: { type: "pane", paneId: pane.id }, intent: "reveal" },
-          ),
-        );
-        if (!opened.ok && !opened.unavailable) {
-          opened = runSafeLayoutAction("open-blank-default", () =>
-            layout.open({ panelId: BLANK_PANEL_ID }, { intent: "reveal" }),
-          );
-        }
-        if (opened.ok) {
-          runSafeLayoutAction("focus-blank-tab", () => {
-            layout.focus(opened.value.tabId);
-          });
-        }
-      }
+      moveFocus(pane.id, orderedTabs, orderedTabs.indexOf(active));
     }
 
-    return this.verifyMainPanesDefocused(layout, closingAgentIds);
+    const after = layout.get();
+    const focused = after.tabs.find((tab) => tab.id === after.focusedTabId);
+    if (focused && closingTab(focused)) {
+      const paneId = focused.paneId ?? options?.paneHint ?? after.focusedPaneId;
+      const pane = after.panes.find((candidate) => candidate.id === paneId);
+      const active = after.tabs.find((tab) => tab.id === pane?.activeTabId);
+      if (active && (visible(active) || (active.panelId === QUALIFIED_BLANK_PANEL_ID && !closingTab(active)))) {
+        runSafeLayoutAction("focus-active-tab", () => layout.focus(active.id));
+      } else if (!pane || active?.id !== focused.id) {
+        const siblings = after.tabs.filter((tab) => tab.paneId === paneId);
+        moveFocus(paneId, siblings, siblings.indexOf(focused));
+      }
+    }
+    return this.verifyMainPanesDefocused(layout.get(), closingAgentIds);
   }
 
   private verifyMainPanesDefocused(
-    layout: PluginWorkspaceLayout,
+    after: PluginWorkspaceLayoutState,
     closingAgentIds: ReadonlySet<string>,
   ): boolean {
-    const after = layout.get();
     const tabsById = new Map(after.tabs.map((tab) => [tab.id, tab]));
 
     if (after.focusedTabId) {
@@ -895,48 +882,30 @@ export class SafeTabsController {
 
   private closeBlankPlaceholderTabs(
     layout: PluginWorkspaceLayout,
-    onlyPaneId?: string | null,
+    resolutions: readonly BlankTabResolution[],
   ): void {
-    const state = layout.get();
-    const openTabIds = new Set(state.tabs.map((tab) => tab.id));
-    for (const pendingId of this.pendingClosingTabsUntil.keys()) {
-      if (!openTabIds.has(pendingId)) {
-        this.pendingClosingTabsUntil.delete(pendingId);
+    for (const { blankTabId, focusSiblingTabId } of resolutions) {
+      if (this.isTabPendingClose(layout.workspaceId, blankTabId)) continue;
+      if (focusSiblingTabId) {
+        runSafeLayoutAction("focus-blank-sibling", () => layout.focus(focusSiblingTabId));
       }
-    }
+      const state = layout.get();
+      if (state.focusedTabId === blankTabId || state.panes.some((pane) => pane.activeTabId === blankTabId)) continue;
 
-    for (const tab of state.tabs) {
-      if (tab.panelId !== QUALIFIED_BLANK_PANEL_ID) continue;
-      if (onlyPaneId !== undefined && onlyPaneId !== null && tab.paneId !== onlyPaneId) continue;
-      const siblingsInPane = state.tabs.filter(
-        (other) =>
-          other.paneId === tab.paneId &&
-          other.id !== tab.id &&
-          !this.isTabPendingClose(other.id) &&
-          other.panelId !== QUALIFIED_BLANK_PANEL_ID &&
-          (() => {
-            const aid = tabAgentId(other);
-            return aid === null || !this.isHidden(aid);
-          })(),
-      );
-      if (siblingsInPane.length > 0) {
-        runSafeLayoutAction("close-blank-placeholder", () => {
-          layout.close(tab.id);
-        });
-      }
+      this.markTabPendingClose(layout.workspaceId, blankTabId);
+      const closed = runSafeLayoutAction("close-blank-placeholder", () => layout.close(blankTabId));
+      if (!closed.ok) this.pendingClosingTabsUntil.get(layout.workspaceId)?.delete(blankTabId);
     }
   }
 
   private ensureWorkspaceWatched(workspaceId: string, layout?: PluginWorkspaceLayout | null): void {
-    if (this.watchedWorkspaces.has(workspaceId)) return;
+    if (this.workspaceEntries.has(workspaceId)) return;
     const resolved = layout ?? this.safeLayout(workspaceId);
     if (!resolved) return;
-
     const unsubscribe = resolved.subscribe(() => {
-      if (this.suppressLayoutReconcileDepth > 0) return;
-      this.reconcileWorkspaceLayout(workspaceId);
+      if (this.workspaceEntries.has(workspaceId)) this.reconcileWorkspace(workspaceId, "layout-change");
     });
-    this.watchedWorkspaces.set(workspaceId, unsubscribe);
+    this.workspaceEntries.set(workspaceId, { unsubscribe, syncState: { kind: "awaiting-sync" } });
   }
 
   private async persistHiddenMetadata(
@@ -993,64 +962,64 @@ export class SafeTabsController {
     const timer = setTimeout(() => {
       this.postHideGuardTimers.delete(agentId);
       if (this.stopped) return;
-      this.reconcileWorkspaceLayout(workspaceId);
+      this.reconcileWorkspace(workspaceId, "server-sync");
     }, JUST_HIDDEN_GUARD_MS + 25);
     this.postHideGuardTimers.set(agentId, timer);
   }
 
-  private collectActiveMainAgentIds(state: PluginWorkspaceLayoutState): readonly string[] {
-    const tabsById = new Map(state.tabs.map((tab) => [tab.id, tab]));
-    const activeIds = new Set<string>();
-
-    if (state.focusedTabId) {
-      const focusedTab = tabsById.get(state.focusedTabId);
-      const aid = focusedTab ? tabAgentId(focusedTab) : null;
-      if (aid) activeIds.add(aid);
-    }
-
-    for (const pane of state.panes) {
-      if (pane.kind !== "main" || !pane.activeTabId) continue;
-      const activeTab = tabsById.get(pane.activeTabId);
-      const aid = activeTab ? tabAgentId(activeTab) : null;
-      if (aid) activeIds.add(aid);
-    }
-
-    return [...activeIds];
+  private clearPendingRevealTimers(agentId: string): void {
+    for (const timer of this.pendingRevealTimers.get(agentId) ?? []) clearTimeout(timer);
+    this.pendingRevealTimers.delete(agentId);
   }
 
-  private revealExternallyFocusedHiddenAgent(
-    workspaceId: string,
-    state: PluginWorkspaceLayoutState,
-  ): boolean {
-    const activeAgentIds = this.collectActiveMainAgentIds(state);
-    let revealedAny = false;
-    const now = Date.now();
-
-    for (const focusedAgentId of activeAgentIds) {
-      if (!this.isHidden(focusedAgentId)) continue;
-      const hiddenAt = this.recentlyHiddenAt.get(focusedAgentId) ?? 0;
-      if (now - hiddenAt <= JUST_HIDDEN_GUARD_MS) {
-        this.schedulePostHideGuardCheck(workspaceId, focusedAgentId);
-        continue;
-      }
-      revealedAny = true;
-      void this.showAgentWindow({ workspaceId, agentId: focusedAgentId });
-    }
-
-    return revealedAny;
+  private isWithinPostHideGuard(agentId: string): boolean {
+    const hiddenAt = this.recentlyHiddenAt.get(agentId);
+    return hiddenAt !== undefined && Date.now() - hiddenAt <= JUST_HIDDEN_GUARD_MS;
   }
 
-  private reconcileWorkspaceLayout(workspaceId: string): void {
-    if (this.stopped || this.suppressLayoutReconcileDepth > 0) return;
-    const layout = this.availableLayout(workspaceId);
-    if (!layout) return;
+  private refreshSyncedWorkspaceBaseline(workspaceId: string, layout: PluginWorkspaceLayout): void {
+    const entry = this.workspaceEntries.get(workspaceId);
+    if (!entry) return;
     const state = layout.get();
+    const ready = this.snapshotReady && state.tabs.length > 0 &&
+      this.verifyMainPanesDefocused(state, this.hiddenSnapshot);
+    entry.syncState = ready
+      ? { kind: "synced", baseline: captureLayoutFocusSnapshot(state) }
+      : { kind: "awaiting-sync" };
+  }
 
-    if (this.revealExternallyFocusedHiddenAgent(workspaceId, state)) {
+  private reconcileWorkspace(workspaceId: string, trigger: ReconcileTrigger): void {
+    if (this.stopped || this.suppressLayoutReconcileDepth > 0) return;
+    const entry = this.workspaceEntries.get(workspaceId);
+    if (!entry) return;
+    const layout = this.safeLayout(workspaceId);
+    if (!layout) {
+      entry.syncState = { kind: "awaiting-sync" };
       return;
     }
-
-    this.closeBlankPlaceholderTabs(layout);
+    const state = layout.get();
+    this.prunePendingCloses(workspaceId, state);
+    const plan = planWorkspaceReconcile({
+      layoutState: state,
+      snapshotReady: this.snapshotReady,
+      syncState: entry.syncState,
+      trigger,
+      getAgentVisibility: (id) => this.resolveVisibility(id),
+      isWithinPostHideGuard: (id) => this.isWithinPostHideGuard(id),
+      isTabPendingClose: (id) => this.isTabPendingClose(workspaceId, id),
+    });
+    entry.syncState = plan.nextSyncState;
+    if (!plan.defocusAgentIds.length && !plan.revealAgentIds.length && !plan.blankResolutions.length) return;
+    for (const agentId of plan.rearmGuardAgentIds) this.schedulePostHideGuardCheck(workspaceId, agentId);
+    this.suppressLayoutReconcileDepth += 1;
+    try {
+      for (const agentId of plan.revealAgentIds) void this.showAgentWindow({ workspaceId, agentId });
+      if (plan.defocusAgentIds.length) this.defocusHiddenAgentTabs(layout, new Set(plan.defocusAgentIds));
+      this.closeBlankPlaceholderTabs(layout, plan.blankResolutions);
+    } finally {
+      this.suppressLayoutReconcileDepth -= 1;
+      this.refreshSyncedWorkspaceBaseline(workspaceId, layout);
+    }
   }
 
   private clearOverrideSweepTimer(): void {
@@ -1079,8 +1048,8 @@ export class SafeTabsController {
       this.overrideSweepTimer = null;
       if (this.stopped) return;
       this.recomputeSnapshot();
-      for (const workspaceId of this.watchedWorkspaces.keys()) {
-        this.reconcileWorkspaceLayout(workspaceId);
+      for (const workspaceId of this.workspaceEntries.keys()) {
+        this.reconcileWorkspace(workspaceId, "server-sync");
       }
     }, delayMs);
   }
@@ -1167,23 +1136,40 @@ export class SafeTabsController {
         this.client.paseo.agents.list({ subscribe: {}, signal }),
       onSnapshot: (snapEntries) => {
         this.agents.clear();
+        for (const entry of this.workspaceEntries.values()) entry.syncState = { kind: "awaiting-sync" };
         for (const entry of snapEntries) {
           this.upsertAgent(entry.agent);
         }
+        this.snapshotReady = true;
         this.recomputeSnapshot();
-        for (const workspaceId of this.watchedWorkspaces.keys()) {
-          this.reconcileWorkspaceLayout(workspaceId);
+        for (const workspaceId of this.workspaceIds) {
+          this.ensureWorkspaceWatched(workspaceId);
+          this.reconcileWorkspace(workspaceId, "server-sync");
         }
       },
       onUpdate: (message) => {
         if (message.type !== "agent_update") return;
         const payload = message.payload;
+        const agentId = payload.kind === "remove" ? payload.agentId : payload.agent.id;
+        const affected = new Set<string>();
+        const previous = this.agents.get(agentId)?.workspaceId;
+        const known = this.knownWorkspaceByAgentId.get(agentId);
+        if (previous) affected.add(previous);
+        if (known) affected.add(known);
         if (payload.kind === "remove") {
           this.agents.delete(payload.agentId);
         } else {
           this.upsertAgent(payload.agent);
+          if (payload.agent.workspaceId) affected.add(payload.agent.workspaceId);
         }
         this.recomputeSnapshot();
+        if (!this.snapshotReady) return;
+        for (const id of this.workspaceEntries.keys()) {
+          if (!affected.has(id) && this.safeLayout(id)?.get().tabs.some((tab) => tabAgentId(tab) === agentId)) {
+            affected.add(id);
+          }
+        }
+        for (const id of affected) this.reconcileWorkspace(id, "server-sync");
       },
     });
   }
