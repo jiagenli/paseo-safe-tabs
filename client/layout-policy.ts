@@ -145,6 +145,7 @@ export function planWorkspaceReconcile(input: {
   readonly getAgentVisibility: (agentId: string) => AgentVisibility;
   readonly isWithinPostHideGuard: (agentId: string) => boolean;
   readonly isTabPendingClose: (tabId: string) => boolean;
+  readonly isPlaceholderBlank: (tabId: string) => boolean;
   readonly explicitlyRevealedAgentIds?: ReadonlySet<string>;
 }): WorkspaceReconcilePlan {
   if (!input.snapshotReady || input.layoutState.tabs.length === 0) {
@@ -237,6 +238,7 @@ export function planBlankClosures(input: {
   readonly layoutState: PluginWorkspaceLayoutState;
   readonly getAgentVisibility: (agentId: string) => AgentVisibility;
   readonly isTabPendingClose: (tabId: string) => boolean;
+  readonly isPlaceholderBlank: (tabId: string) => boolean;
   readonly explicitlyRevealedAgentIds?: ReadonlySet<string>;
   readonly defocusAgentIds?: ReadonlySet<string>;
 }): readonly BlankTabResolution[] {
@@ -244,7 +246,13 @@ export function planBlankClosures(input: {
   const panesById = new Map(input.layoutState.panes.map((pane) => [pane.id, pane]));
   const blankResolutions: BlankTabResolution[] = [];
   for (const tab of input.layoutState.tabs) {
-    if (tab.panelId !== QUALIFIED_BLANK_PANEL_ID || input.isTabPendingClose(tab.id)) continue;
+    if (
+      tab.panelId !== QUALIFIED_BLANK_PANEL_ID ||
+      !input.isPlaceholderBlank(tab.id) ||
+      input.isTabPendingClose(tab.id)
+    ) {
+      continue;
+    }
     const pane = tab.paneId !== null ? panesById.get(tab.paneId) : undefined;
     const paneOrderedTabs = pane
       ? pane.tabIds

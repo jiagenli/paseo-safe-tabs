@@ -64,6 +64,7 @@ function readMetadataHiddenAt(
 interface WorkspaceWatchEntry {
   readonly unsubscribe: () => void;
   syncState: WorkspaceSyncState;
+  readonly placeholderBlankTabIds: Set<string>;
 }
 
 function runSafeLayoutAction<T>(
@@ -636,6 +637,7 @@ export class SafeTabsController {
           explicitlyRevealedAgentIds: explicitlyRevealed,
           getAgentVisibility: (id) => this.resolveVisibility(id),
           isTabPendingClose: (id) => this.isTabPendingClose(workspaceId, id),
+          isPlaceholderBlank: (id) => this.isPlaceholderBlank(workspaceId, id),
         }));
       } finally {
         this.suppressLayoutReconcileDepth -= 1;
@@ -824,6 +826,7 @@ export class SafeTabsController {
       }
       if (opened.ok) {
         const { tabId } = opened.value;
+        this.workspaceEntries.get(layout.workspaceId)?.placeholderBlankTabIds.add(tabId);
         runSafeLayoutAction("focus-blank-tab", () => layout.focus(tabId));
       }
     };
@@ -894,7 +897,11 @@ export class SafeTabsController {
 
       this.markTabPendingClose(layout.workspaceId, blankTabId);
       const closed = runSafeLayoutAction("close-blank-placeholder", () => layout.close(blankTabId));
-      if (!closed.ok) this.pendingClosingTabsUntil.get(layout.workspaceId)?.delete(blankTabId);
+      if (closed.ok) {
+        this.workspaceEntries.get(layout.workspaceId)?.placeholderBlankTabIds.delete(blankTabId);
+      } else {
+        this.pendingClosingTabsUntil.get(layout.workspaceId)?.delete(blankTabId);
+      }
     }
   }
 
@@ -905,7 +912,18 @@ export class SafeTabsController {
     const unsubscribe = resolved.subscribe(() => {
       if (this.workspaceEntries.has(workspaceId)) this.reconcileWorkspace(workspaceId, "layout-change");
     });
-    this.workspaceEntries.set(workspaceId, { unsubscribe, syncState: { kind: "awaiting-sync" } });
+    const restoredBlankTabIds = resolved.get().tabs
+      .filter((tab) => tab.panelId === QUALIFIED_BLANK_PANEL_ID)
+      .map((tab) => tab.id);
+    this.workspaceEntries.set(workspaceId, {
+      unsubscribe,
+      syncState: { kind: "awaiting-sync" },
+      placeholderBlankTabIds: new Set(restoredBlankTabIds),
+    });
+  }
+
+  private isPlaceholderBlank(workspaceId: string, tabId: string): boolean {
+    return this.workspaceEntries.get(workspaceId)?.placeholderBlankTabIds.has(tabId) ?? false;
   }
 
   private async persistHiddenMetadata(
@@ -999,6 +1017,9 @@ export class SafeTabsController {
     }
     const state = layout.get();
     this.prunePendingCloses(workspaceId, state);
+    for (const tabId of entry.placeholderBlankTabIds) {
+      if (!state.tabs.some((tab) => tab.id === tabId)) entry.placeholderBlankTabIds.delete(tabId);
+    }
     const plan = planWorkspaceReconcile({
       layoutState: state,
       snapshotReady: this.snapshotReady,
@@ -1007,6 +1028,7 @@ export class SafeTabsController {
       getAgentVisibility: (id) => this.resolveVisibility(id),
       isWithinPostHideGuard: (id) => this.isWithinPostHideGuard(id),
       isTabPendingClose: (id) => this.isTabPendingClose(workspaceId, id),
+      isPlaceholderBlank: (id) => entry.placeholderBlankTabIds.has(id),
     });
     entry.syncState = plan.nextSyncState;
     if (!plan.defocusAgentIds.length && !plan.revealAgentIds.length && !plan.blankResolutions.length) return;
