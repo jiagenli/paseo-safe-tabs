@@ -903,7 +903,8 @@ const fileTab = { id: "file", paneId: "main", panelId: "paseo/file", params: {} 
     return planWorkspaceReconcile({ layoutState, snapshotReady: true,
       syncState: previous ? { kind: "synced", baseline: captureLayoutFocusSnapshot(previous) } : { kind: "awaiting-sync" },
       trigger: "layout-change", getAgentVisibility: () => visibility(),
-      isWithinPostHideGuard: () => false, isTabPendingClose: () => false, ...overrides });
+      isWithinPostHideGuard: () => false, isTabPendingClose: () => false, isPlaceholderBlank: () => true,
+      ...overrides });
   }
   function assertDefocus(result) {
     assert.deepEqual(result.revealAgentIds, []);
@@ -994,6 +995,61 @@ const fileTab = { id: "file", paneId: "main", panelId: "paseo/file", params: {} 
     delete globalThis.IS_REACT_ACT_ENVIRONMENT;
   }
   console.log("PASS Test 11: Mounted session panel registers its workspace and restores only on a card press");
+}
+
+{
+  const workspaceId = "menu-overview";
+  const layout = createMockLayout(workspaceId, [agentTab("live")]);
+  const fixture = createMockClient({
+    layouts: new Map([[workspaceId, layout]]),
+    initialAgents: [{ id: "live", workspaceId, metadata: {} }],
+  });
+  const ctrl = new SafeTabsController(fixture.client);
+  await Promise.resolve();
+  const hasBlank = () => layout.get().tabs.some((t) => t.id === blankId);
+
+  layout.open({ panelId: "paseo-safe-tabs/blank" }, { intent: "reveal" });
+  await sleep(10);
+  assert.equal(hasBlank(), true, "Overview opened from the + menu must stay open beside a visible session");
+  assert.equal(layout.get().focusedTabId, blankId, "Overview opened from the + menu must keep focus");
+  layout.close(blankId);
+  await sleep(10);
+
+  assert.equal(await ctrl.hideAgentWindow({ workspaceId, agentId: "live" }), true);
+  assert.equal(layout.get().focusedTabId, blankId, "Hiding the last session opens the placeholder overview");
+  await ctrl.showAgentWindow({ workspaceId, agentId: "live" });
+  await sleep(220);
+  assert.equal(hasBlank(), false, "Placeholder overview yields once the session is visible again");
+
+  layout.open({ panelId: "paseo-safe-tabs/blank" }, { intent: "reveal" });
+  await sleep(10);
+  assert.equal(hasBlank(), true, "Reopening the overview after a placeholder closed must stay open");
+  assert.equal(layout.get().focusedTabId, blankId);
+  ctrl.dispose();
+  console.log("PASS Test 12: Overview opened from the + menu stays open; only plugin placeholders auto-close");
+}
+
+{
+  const workspaceId = "sidebar-restore";
+  const layout = createMockLayout(workspaceId, [agentTab("solo")]);
+  const fixture = createMockClient({
+    layouts: new Map([[workspaceId, layout]]),
+    initialAgents: [{ id: "solo", workspaceId, metadata: {} }],
+  });
+  const ctrl = new SafeTabsController(fixture.client);
+  await Promise.resolve();
+
+  assert.equal(await ctrl.hideAgentWindow({ workspaceId, agentId: "solo" }), true);
+  await sleep(10);
+  assert.equal(layout.get().focusedTabId, blankId, "Closing the only session shows the overview");
+
+  assert.equal(await ctrl.handleSidebarWorkspaceClick(workspaceId, { wasAlreadyActive: true }), true);
+  await sleep(220);
+  assert.equal(ctrl.isHidden("solo"), false, "Sidebar row click restores the hidden session");
+  assert.equal(layout.get().focusedTabId, "solo", "Sidebar row click focuses the restored session");
+  assert.equal(layout.get().tabs.some((t) => t.id === blankId), false, "Placeholder overview yields to the restored session");
+  ctrl.dispose();
+  console.log("PASS Test 13: Clicking the active workspace row in the sidebar restores its hidden session");
 }
 
 console.log("\nALL REGRESSION TESTS PASSED!");
