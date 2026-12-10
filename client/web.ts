@@ -25,6 +25,7 @@ interface DomElement {
 
 interface DomEvent {
   readonly target: unknown;
+  readonly type?: string;
   readonly key?: string;
   readonly code?: string;
   readonly metaKey?: boolean;
@@ -516,10 +517,47 @@ export function installWebTabProtection(
     });
   };
 
+  // Paseo commits sidebar navigation on pointer down, so the route and row selection already
+  // point at the clicked workspace by the time `click` fires. Snapshot them before that.
+  let sidebarPress: { workspaceId: string; wasAlreadyActive: boolean } | null = null;
+
+  const resolveSidebarRowPress = (
+    event: DomEvent,
+  ): { workspaceId: string; wasAlreadyActive: boolean } | null => {
+    if (event.button !== undefined && event.button !== 0) return null;
+    if (event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) return null;
+    const el = event.target as DomElement | null;
+    if (!el || typeof el.closest !== "function") return null;
+    if (el.closest(SIDEBAR_ROW_TRAILING_SELECTOR)) return null;
+    const row = el.closest(SIDEBAR_ROW_SELECTOR);
+    if (!row) return null;
+    if (row.getAttribute("role") === "checkbox" || row.getAttribute("aria-checked") !== null) {
+      return null;
+    }
+    const testId = row.getAttribute("data-testid");
+    if (!testId || !testId.startsWith(SIDEBAR_ROW_PREFIX)) return null;
+    const workspaceId = controller.resolveWorkspaceIdFromKey(
+      testId.slice(SIDEBAR_ROW_PREFIX.length),
+    );
+    if (!workspaceId) return null;
+    const ariaSelected = row.getAttribute("aria-selected");
+    const wasAlreadyActive =
+      ariaSelected === "true"
+        ? true
+        : ariaSelected === "false"
+          ? false
+          : resolveCurrentWorkspaceId(controller) === workspaceId;
+    return { workspaceId, wasAlreadyActive };
+  };
+
   const handlePressStart = (event: DomEvent) => {
     const intent = resolveCloseInterceptionIntent(event, controller);
-    if (!intent) return;
-    swallowEvent(event);
+    if (intent) {
+      swallowEvent(event);
+      return;
+    }
+    if (event.type === "mousedown" && sidebarPress) return;
+    sidebarPress = resolveSidebarRowPress(event);
   };
 
   const handlePressEnd = (event: DomEvent) => {
@@ -564,23 +602,14 @@ export function installWebTabProtection(
       return;
     }
 
-    if (event.button !== undefined && event.button !== 0) return;
-    const el = event.target as DomElement | null;
-    if (!el || typeof el.closest !== "function") return;
-    if (el.closest(SIDEBAR_ROW_TRAILING_SELECTOR)) return;
+    const press = sidebarPress;
+    sidebarPress = null;
+    const clicked = resolveSidebarRowPress(event);
+    if (!clicked) return;
+    if (press && press.workspaceId !== clicked.workspaceId) return;
 
-    const row = el.closest(SIDEBAR_ROW_SELECTOR);
-    if (!row) return;
-    const testId = row.getAttribute("data-testid");
-    if (!testId || !testId.startsWith(SIDEBAR_ROW_PREFIX)) return;
-
-    const rawKey = testId.slice(SIDEBAR_ROW_PREFIX.length);
-    const workspaceId = controller.resolveWorkspaceIdFromKey(rawKey);
-    if (!workspaceId) return;
-
-    const currentBeforeClick = resolveCurrentWorkspaceId(controller);
-    const wasAlreadyActive = currentBeforeClick === workspaceId;
-    void controller.handleSidebarWorkspaceClick(workspaceId, { wasAlreadyActive });
+    const wasAlreadyActive = press ? press.wasAlreadyActive : clicked.wasAlreadyActive;
+    void controller.handleSidebarWorkspaceClick(clicked.workspaceId, { wasAlreadyActive });
   };
 
   const handleKeyDown = (event: DomEvent) => {

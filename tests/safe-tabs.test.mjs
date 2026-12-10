@@ -98,6 +98,7 @@ function createMockDom(initialPathname) {
     let propagationStopped = false;
     let defaultPrevented = false;
     const event = {
+      type,
       target: targetEl,
       button: init.button ?? 0,
       key: init.key,
@@ -1050,6 +1051,80 @@ const fileTab = { id: "file", paneId: "main", panelId: "paseo/file", params: {} 
   assert.equal(layout.get().tabs.some((t) => t.id === blankId), false, "Placeholder overview yields to the restored session");
   ctrl.dispose();
   console.log("PASS Test 13: Clicking the active workspace row in the sidebar restores its hidden session");
+}
+
+{
+  // Paseo navigates on pointer down, so by `click` the route and `aria-selected` already show the clicked workspace.
+  const dom = createMockDom("/h/srv_local/workspace/wks_other");
+  globalThis.window = dom.win;
+  globalThis.document = dom.doc;
+
+  const workspaceId = "wks_daily";
+  const otherLayout = createMockLayout("wks_other", [agentTab("other")]);
+  const layout = createMockLayout(workspaceId, [agentTab("visible"), agentTab("closed")]);
+  const fixture = createMockClient({
+    layouts: new Map([
+      [workspaceId, layout],
+      ["wks_other", otherLayout],
+    ]),
+    initialAgents: [
+      { id: "other", workspaceId: "wks_other", metadata: {} },
+      { id: "visible", workspaceId, metadata: {} },
+      { id: "closed", workspaceId, metadata: {} },
+    ],
+  });
+  const ctrl = new SafeTabsController(fixture.client);
+  const cleanup = installWebTabProtection(ctrl, { formatReopenedToast: (t) => String(t) });
+  await sleep(15);
+  assert.equal(await ctrl.hideAgentWindow({ workspaceId, agentId: "closed" }), true);
+  await sleep(10);
+
+  let rowSelected = false;
+  let bulkSelectionMode = false;
+  const row = {
+    getAttribute: (name) => {
+      if (name === "data-testid") return `sidebar-workspace-row-srv_local:${workspaceId}`;
+      if (name === "role") return bulkSelectionMode ? "checkbox" : "button";
+      if (name === "aria-checked") return bulkSelectionMode ? "false" : null;
+      if (name === "aria-selected") return bulkSelectionMode ? null : String(rowSelected);
+      return null;
+    },
+    closest: (sel) => (sel.includes("sidebar-workspace-row-") ? row : null),
+  };
+  const pressRow = async (init = {}) => {
+    dom.dispatchCapture("pointerdown", row, init);
+    if (!bulkSelectionMode && !init.shiftKey && !init.metaKey) {
+      dom.win.location.pathname = `/h/srv_local/workspace/${workspaceId}`;
+      rowSelected = true;
+    }
+    dom.dispatchCapture("mousedown", row, init);
+    dom.dispatchCapture("click", row, init);
+    await sleep(220);
+  };
+
+  await pressRow();
+  assert.equal(ctrl.isHidden("closed"), true, "Switching into a workspace with a visible tab must not restore hidden sessions");
+
+  // Navigating to a non-workspace route (e.g. /schedules) clears row selection even if lastActiveWorkspaceId remains set
+  dom.win.location.pathname = "/schedules";
+  rowSelected = false;
+  await pressRow();
+  assert.equal(ctrl.isHidden("closed"), true, "Switching back from a non-workspace screen must not restore hidden sessions");
+
+  // Shift-clicking or bulk-selection clicks on an active row must not restore hidden sessions
+  await pressRow({ shiftKey: true });
+  assert.equal(ctrl.isHidden("closed"), true, "Modifier selection clicks must not restore hidden sessions");
+  bulkSelectionMode = true;
+  await pressRow();
+  assert.equal(ctrl.isHidden("closed"), true, "Bulk selection mode clicks must not restore hidden sessions");
+  bulkSelectionMode = false;
+
+  await pressRow();
+  assert.equal(ctrl.isHidden("closed"), false, "Clicking the already active workspace row restores its hidden session");
+
+  cleanup();
+  ctrl.dispose();
+  console.log("PASS Test 14: Sidebar switch judges 'already active' before Paseo's pointer-down navigation");
 }
 
 console.log("\nALL REGRESSION TESTS PASSED!");
