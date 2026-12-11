@@ -267,18 +267,16 @@ export class SafeTabsController {
     workspaceId: string,
     options: { wasAlreadyActive: boolean },
   ): Promise<boolean> {
-    const rootAgents: ObservedAgentRecord[] = [];
+    if (!options.wasAlreadyActive) return false;
+
+    const hidden: ObservedAgentRecord[] = [];
     for (const record of this.agents.values()) {
       if (record.archivedAt || record.parentAgentId) continue;
-      if (record.workspaceId === workspaceId) {
-        rootAgents.push(record);
+      if (record.workspaceId === workspaceId && this.isHidden(record.id)) {
+        hidden.push(record);
       }
     }
-
-    const visible = rootAgents.filter((record) => !this.isHidden(record.id));
-    const hidden = rootAgents
-      .filter((record) => this.isHidden(record.id))
-      .sort((a, b) => this.resolveHiddenAt(b) - this.resolveHiddenAt(a));
+    hidden.sort((a, b) => this.resolveHiddenAt(b) - this.resolveHiddenAt(a));
 
     let targetId: string | null = hidden[0]?.id ?? null;
     if (!targetId) {
@@ -298,11 +296,8 @@ export class SafeTabsController {
 
     if (!targetId) return false;
 
-    if (visible.length === 0 || options.wasAlreadyActive) {
-      await this.showAgentWindow({ workspaceId, agentId: targetId });
-      return true;
-    }
-    return false;
+    await this.showAgentWindow({ workspaceId, agentId: targetId });
+    return true;
   }
 
   availableLayout(workspaceId: string): PluginWorkspaceLayout | null {

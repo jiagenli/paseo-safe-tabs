@@ -1127,4 +1127,77 @@ const fileTab = { id: "file", paneId: "main", panelId: "paseo/file", params: {} 
   console.log("PASS Test 14: Sidebar switch judges 'already active' before Paseo's pointer-down navigation");
 }
 
+{
+  const dom = createMockDom("/h/srv_local/workspace/wks_solo");
+  globalThis.window = dom.win;
+  globalThis.document = dom.doc;
+
+  const workspaceId = "wks_solo";
+  const otherWorkspaceId = "wks_other";
+  const layout = createMockLayout(workspaceId, [agentTab("solo")]);
+  const otherLayout = createMockLayout(otherWorkspaceId, [agentTab("other")]);
+  const fixture = createMockClient({
+    layouts: new Map([
+      [workspaceId, layout],
+      [otherWorkspaceId, otherLayout],
+    ]),
+    initialAgents: [
+      { id: "solo", workspaceId, metadata: {} },
+      { id: "other", workspaceId: otherWorkspaceId, metadata: {} },
+    ],
+  });
+  const ctrl = new SafeTabsController(fixture.client);
+  const cleanup = installWebTabProtection(ctrl, { formatReopenedToast: (t) => String(t) });
+  await sleep(15);
+
+  assert.equal(await ctrl.hideAgentWindow({ workspaceId, agentId: "solo" }), true);
+  await sleep(10);
+  assert.equal(layout.get().focusedTabId, blankId, "Closing the last tab shows the overview placeholder");
+
+  let soloRowSelected = false;
+  dom.win.location.pathname = `/h/srv_local/workspace/${otherWorkspaceId}`;
+  const soloRow = {
+    getAttribute: (name) => {
+      if (name === "data-testid") return `sidebar-workspace-row-srv_local:${workspaceId}`;
+      if (name === "role") return "button";
+      if (name === "aria-checked") return null;
+      if (name === "aria-selected") return String(soloRowSelected);
+      return null;
+    },
+    closest: (sel) => (sel.includes("sidebar-workspace-row-") ? soloRow : null),
+  };
+  const pressSoloRow = async () => {
+    dom.dispatchCapture("pointerdown", soloRow);
+    dom.win.location.pathname = `/h/srv_local/workspace/${workspaceId}`;
+    soloRowSelected = true;
+    dom.dispatchCapture("mousedown", soloRow);
+    dom.dispatchCapture("click", soloRow);
+    await sleep(220);
+  };
+
+  await pressSoloRow();
+  assert.equal(
+    ctrl.isHidden("solo"),
+    true,
+    "Switching back to a workspace whose last tab was closed must keep that tab hidden",
+  );
+  assert.equal(
+    layout.get().focusedTabId,
+    blankId,
+    "Switching back to a workspace with no visible tabs must stay on the overview placeholder",
+  );
+
+  await pressSoloRow();
+  assert.equal(
+    ctrl.isHidden("solo"),
+    false,
+    "Clicking the already active workspace row restores its hidden session",
+  );
+  assert.equal(layout.get().focusedTabId, "solo", "Restoring focuses the reopened session");
+
+  cleanup();
+  ctrl.dispose();
+  console.log("PASS Test 15: Switching back to a workspace whose last tab was closed keeps it hidden");
+}
+
 console.log("\nALL REGRESSION TESTS PASSED!");
