@@ -9,6 +9,7 @@ import { captureLayoutFocusSnapshot, planWorkspaceReconcile, resolveAgentVisibil
 import { PluginWorkspaceUnavailableError } from "@getpaseo/plugin/client";
 import { SafeTabsController } from "../client/controller.ts";
 import { installWebTabProtection } from "../client/web.ts";
+import { computeVisibleTabWidths } from "../client/tab-widths.ts";
 
 function createMockDom(initialPathname) {
   const windowCaptureListeners = new Map();
@@ -132,7 +133,165 @@ function createMockDom(initialPathname) {
     return { defaultPrevented, propagationStopped };
   }
 
-  return { win, doc, head, dispatchCapture, docCaptureListeners };
+  return { win, doc, head, dispatchCapture, docCaptureListeners, windowCaptureListeners };
+}
+
+// Native row fixture: measurement layer + flex rail + ScrollView content, with
+// SortableInlineList wrappers, tab-slot margins and a sibling hover-close overlay.
+function createTabWidthDom() {
+  const dom = createMockDom("/h/local/workspace/widths");
+  const mutationObservers = [];
+  const resizeObservers = [];
+  const frames = new Map();
+  const stats = { layoutReads: 0 };
+  let nextFrame = 1;
+  const mutations = [];
+  const descendants = (el) => (el.children ?? []).flatMap((child) => [child, ...descendants(child)]);
+  const matches = (el, selector) => [...selector.matchAll(/\[([^\]^=]+)(\^?=)?(?:"([^"]*)")?\]/g)]
+    .every(([, name, op, value]) => op === "^=" ? el.getAttribute(name)?.startsWith(value) :
+      op === "=" ? el.getAttribute(name) === value : el.getAttribute(name) !== null);
+  function element(attrs = {}, computed = {}, rectWidth = 0) {
+    const el = dom.doc.createElement("div");
+    const set = el.setAttribute;
+    el.setAttribute = (name, value) => {
+      set(name, value);
+      mutations.push({ type: "attributes", attributeName: name, target: el });
+    };
+    el.removeAttribute = (name) => {
+      if (el.getAttribute(name) === null) return;
+      // createMockDom owns its attribute map; null models a removed attribute.
+      set(name, null);
+      mutations.push({ type: "attributes", attributeName: name, target: el });
+    };
+    for (const [name, value] of Object.entries(attrs)) el.setAttribute(name, value);
+    el.children = [];
+    el.computed = computed;
+    el.rectWidth = rectWidth;
+    el.clientWidth = rectWidth;
+    el.scrollWidth = rectWidth;
+    el.getBoundingClientRect = () => { stats.layoutReads++; return { width: el.rectWidth, height: 28 }; };
+    el.closest = (selector) => {
+      for (let node = el; node; node = node.parentElement) if (matches(node, selector)) return node;
+      return null;
+    };
+    el.querySelectorAll = (selector) => descendants(el).filter((node) => matches(node, selector));
+    el.appendChild = (child) => {
+      child.parentElement = el;
+      el.children.push(child);
+      mutations.push({ type: "childList", target: el, addedNodes: [child] });
+    };
+    return el;
+  }
+  dom.doc.querySelectorAll = (selector) => descendants(dom.doc.body).filter((node) => matches(node, selector));
+  dom.doc.body.querySelectorAll = dom.doc.querySelectorAll;
+  dom.win.getComputedStyle = (el) => el.computed ?? {};
+  dom.win.requestAnimationFrame = (callback) => { const id = nextFrame++; frames.set(id, callback); return id; };
+  dom.win.cancelAnimationFrame = (id) => frames.delete(id);
+  dom.win.MutationObserver = class {
+    constructor(callback) { this.callback = callback; this.connected = false; mutationObservers.push(this); }
+    observe(target, options) { this.target = target; this.options = options; this.connected = true; }
+    disconnect() { this.connected = false; }
+  };
+  dom.win.ResizeObserver = class {
+    constructor(callback) { this.callback = callback; this.targets = new Set(); this.connected = true; resizeObservers.push(this); }
+    observe(el) { this.targets.add(el); }
+    unobserve(el) { this.targets.delete(el); }
+    disconnect() { this.targets.clear(); this.connected = false; }
+  };
+  const hiddenIds = new Set();
+  const subscribers = new Set();
+  const controller = {
+    getHiddenIds: () => hiddenIds,
+    subscribe(fn) { subscribers.add(fn); return () => subscribers.delete(fn); },
+  };
+  const marker = (el, kind = "width") => {
+    const style = dom.head.children.find((el) => el.id.startsWith("paseo-safe-tabs-style-"));
+    return el.getAttribute(`data-${style.id}-${kind}`);
+  };
+  function row({ labels = [300, 40], hiddenCount = 11, fallback = false, railWidth = 964, blank = false } = {}) {
+    const nativeRow = element({ "data-testid": "workspace-tabs-row" });
+    const measurements = element({}, { position: "absolute", opacity: "0", pointerEvents: "none" });
+    const rail = element({}, { flex: "1" }, railWidth);
+    const scroll = element({ "data-testid": "workspace-tabs-scroll" }, { overflowX: fallback ? "auto" : "hidden" }, 180);
+    const content = element({}, { paddingLeft: "4px", paddingRight: "4px" });
+    nativeRow.appendChild(measurements);
+    nativeRow.appendChild(rail);
+    rail.appendChild(scroll);
+    scroll.appendChild(content);
+    const tabs = [];
+    const addTab = (id, labelWidth, selected = false, isHidden = false) => {
+      const wrapper = element({}, { transform: "translate3d(0,0,0)" });
+      const slot = element({}, { marginLeft: "2px", marginRight: "2px" });
+      const hover = element({}, { position: "relative" });
+      const tab = element({ "data-testid": id, "aria-selected": String(selected), "aria-label": `title-${id}` });
+      tab.style = { minWidth: "68px", width: "68px", maxWidth: "68px" };
+      const handle = element({ "data-status-bucket": "none" });
+      const icon = element();
+      const label = element({ dir: "auto" }, { fontSize: "14px" }, Math.min(labelWidth, 30));
+      label.textContent = `title-${id}`;
+      label.scrollWidth = labelWidth;
+      const measure = element({}, {}, labelWidth);
+      measure.textContent = label.textContent;
+      measurements.appendChild(measure);
+      content.appendChild(wrapper);
+      wrapper.appendChild(slot);
+      slot.appendChild(hover);
+      hover.appendChild(tab);
+      hover.appendChild(element({ "data-testid": `workspace-agent-close-${id}` }));
+      tab.appendChild(handle);
+      handle.appendChild(icon);
+      handle.appendChild(label);
+      tab.getClientRects = () => {
+        const agentId = id.slice("workspace-tab-agent_".length);
+        return (id.endsWith("15_paseo-safe-tabs_5_blank") || hiddenIds.has(agentId) && tab.getAttribute("aria-selected") !== "true")
+          ? [] : [{ width: 68, height: 28 }];
+      };
+      if (isHidden) hiddenIds.add(id.slice("workspace-tab-agent_".length));
+      const item = { tab, label, measure, wrapper, slot, hover };
+      tabs.push(item);
+      return item;
+    };
+    labels.forEach((width, i) => addTab(`workspace-tab-agent_visible${i}`, width, i === 0));
+    for (let i = 0; i < hiddenCount; i++) addTab(`workspace-tab-agent_hidden${i}`, 300, false, true);
+    if (blank) addTab("workspace-tab-plugin_workspace_15_paseo-safe-tabs_5_blank", 60);
+    if (!fallback) {
+      const addSlot = element({}, {}, 36);
+      addSlot.appendChild(element({ "data-testid": "workspace-new-tab-button" }, {}, 28));
+      content.appendChild(addSlot);
+    }
+    nativeRow.parentElement = dom.doc.body;
+    dom.doc.body.children.push(nativeRow);
+    mutations.push({ type: "childList", target: dom.doc.body, addedNodes: [nativeRow] });
+    return { nativeRow, measurements, rail, scroll, content, tabs, addTab };
+  }
+  const flushMutations = () => {
+    let passes = 0;
+    while (mutations.length) {
+      assert.ok(++passes < 10, "Observer mutations must settle without a callback loop");
+      const records = mutations.splice(0);
+      for (const observer of mutationObservers) {
+        const relevant = records.filter((record) => observer.connected &&
+          (record.type !== "attributes" || observer.options.attributeFilter.includes(record.attributeName)));
+        if (relevant.length) observer.callback(relevant);
+      }
+    }
+    return passes;
+  };
+  const flushFrames = () => {
+    const pending = [...frames.values()];
+    frames.clear();
+    for (const fn of pending) fn();
+    flushMutations();
+  };
+  const notify = () => { for (const fn of subscribers) fn(); flushMutations(); };
+  const start = () => {
+    globalThis.window = dom.win;
+    globalThis.document = dom.doc;
+    mutations.length = 0;
+    return installWebTabProtection(controller, { formatReopenedToast: String });
+  };
+  return { ...dom, row, marker, element, hiddenIds, subscribers, start, notify, mutations,
+    flushMutations, flushFrames, mutationObservers, resizeObservers, frames, stats };
 }
 
 function createMockLayout(workspaceId, initialTabs, options = {}) {
@@ -1198,6 +1357,263 @@ const fileTab = { id: "file", paneId: "main", panelId: "paseo/file", params: {} 
   cleanup();
   ctrl.dispose();
   console.log("PASS Test 15: Switching back to a workspace whose last tab was closed keeps it hidden");
+}
+
+{
+  assert.deepEqual(computeVisibleTabWidths([], 100), { widths: [], requiresHorizontalScroll: false });
+  assert.deepEqual(computeVisibleTabWidths([300, 40, 0], 1000), {
+    widths: [160, 78, 64], requiresHorizontalScroll: false,
+  });
+  assert.deepEqual(computeVisibleTabWidths([300, 40, 0], 240), {
+    widths: [106, 70, 64], requiresHorizontalScroll: false,
+  });
+  assert.deepEqual(computeVisibleTabWidths(Array(10).fill(300), 880), {
+    widths: Array(10).fill(88), requiresHorizontalScroll: false,
+  });
+  assert.deepEqual(computeVisibleTabWidths([300, 300], 128), {
+    widths: [64, 64], requiresHorizontalScroll: false,
+  });
+  assert.deepEqual(computeVisibleTabWidths([300, 40], 127), {
+    widths: [160, 78], requiresHorizontalScroll: true,
+  });
+  assert.deepEqual(computeVisibleTabWidths([NaN, -20, Infinity], NaN), {
+    widths: [64, 64, 64], requiresHorizontalScroll: true,
+  });
+  // Fractional measurements and independent native rounding must never cause clipping.
+  for (const count of [1, 2, 10, 25]) {
+    for (const extra of [0, 0.4, 1.9, 40, 99, 400]) {
+      const available = 64 * count + extra;
+      const result = computeVisibleTabWidths(Array.from({ length: count }, (_, i) => 26.7 + i * 16.4), available);
+      assert.equal(result.requiresHorizontalScroll, false);
+      assert.ok(result.widths.every((width) => Number.isInteger(width) && width >= 64 && width <= 160));
+      assert.ok(result.widths.reduce((sum, width) => sum + width, 0) <= available);
+    }
+  }
+  console.log("PASS Test 16: Visible-width allocation preserves native bounds and proportions without rounding overflow");
+}
+
+{
+  const dom = createTabWidthDom();
+  const row = dom.row({ blank: true });
+  const explorer = dom.row({ labels: [40, 60], hiddenCount: 0 });
+  const blankOnly = dom.row({ labels: [40], hiddenCount: 0, blank: true });
+  const removeWebProtection = dom.start();
+  const [long, short] = row.tabs;
+  assert.equal(dom.marker(long.tab), "160", "A: a 68px native long tab regains its desired width");
+  assert.equal(dom.marker(short.tab), "78", "A: a short title fits its content, rather than always taking 160px");
+  assert.equal(dom.marker(row.scroll, "scroll"), null);
+  assert.deepEqual(long.tab.style, { minWidth: "68px", width: "68px", maxWidth: "68px" }, "Native inline styles stay intact");
+  assert.equal(dom.marker(row.tabs.at(-1).tab), null, "Blank stays hidden even when selected");
+  row.tabs.at(-1).tab.setAttribute("aria-selected", "true");
+  dom.flushMutations();
+  assert.equal(dom.marker(row.tabs.at(-1).tab), null);
+  assert.equal(dom.marker(explorer.tabs[0].tab), null, "A pane without hidden tabs gets zero width intervention");
+  assert.equal(dom.resizeObservers[0].targets.has(explorer.rail), false);
+  assert.equal(dom.marker(blankOnly.tabs[0].tab), "78", "A hidden blank alone enables width correction");
+  const sheet = dom.head.children[0].textContent;
+  assert.match(sheet, /:not\(\[aria-selected="true"\]\)/, "Existing selected-tab hide protection is preserved");
+  assert.match(sheet, /min-width: 160px !important; width: 160px !important; max-width: 160px !important/);
+  assert.match(sheet, /overflow-x: auto !important/);
+  const layoutReads = dom.stats.layoutReads;
+  const terminal = dom.element();
+  dom.mutations.push({ type: "characterData", target: terminal });
+  dom.flushMutations();
+  assert.equal(dom.stats.layoutReads, layoutReads, "Terminal output does not trigger tab layout reads");
+
+  // Reordering must not map the short measurement to the long title.
+  row.content.children.reverse();
+  dom.mutations.push({ type: "childList", target: row.content });
+  dom.flushMutations();
+  assert.equal(dom.marker(long.tab), "160");
+  assert.equal(dom.marker(short.tab), "78");
+  assert.equal(long.wrapper.style.transform, undefined);
+  assert.equal(long.wrapper.computed.transform, "translate3d(0,0,0)", "Sortable wrapper transforms are untouched");
+  assert.equal(long.hover.children.length, 2, "Hover-close overlay is still a sibling of the tab");
+
+  short.label.textContent = "renamed";
+  short.measure.textContent = "renamed";
+  short.measure.rectWidth = 100;
+  dom.mutations.push({ type: "characterData", target: short.label });
+  dom.flushMutations();
+  assert.equal(dom.marker(short.tab), "138", "Title changes use fresh native measurement widths");
+  const modified = dom.element({ "data-testid": "workspace-tab-modified-visible1" });
+  short.tab.children[0].appendChild(modified);
+  dom.flushMutations();
+  assert.equal(dom.marker(short.tab), "150", "Modified indicator reserves the native extra 12px");
+  row.measurements.children = [];
+  short.label.scrollWidth = 50;
+  dom.mutations.push({ type: "childList", target: row.measurements });
+  dom.flushMutations();
+  assert.equal(dom.marker(short.tab), "100", "Missing measurement layer falls back to untruncated label scrollWidth");
+  assert.equal(dom.resizeObservers[0].targets.has(short.measure), false, "Removed measurements are unobserved");
+  short.tab.children[0].children = [];
+  short.tab.setAttribute("aria-label", "A very long loading title that needs the maximum tab width");
+  dom.flushMutations();
+  assert.equal(dom.marker(short.tab), "160", "Missing label uses a bounded title estimate");
+  removeWebProtection();
+  console.log("PASS Test 17: A, scoped DOM overrides, blank hiding, title measurement, modified labels and sorting");
+}
+
+{
+  const dom = createTabWidthDom();
+  const row = dom.row({ labels: Array(10).fill(300), hiddenCount: 5 });
+  const removeWebProtection = dom.start();
+  assert.deepEqual(row.tabs.slice(0, 10).map(({ tab }) => dom.marker(tab)), Array(10).fill("88"),
+    "B: widths fit the actual rail minus padding, slot margins and inline +");
+  assert.equal(dom.marker(row.scroll, "scroll"), null);
+  const assertFits = () => {
+    const total = row.tabs.slice(0, 10).reduce((sum, { tab }) => sum + Number(dom.marker(tab)), 0);
+    assert.ok(total + 8 + 40 + 36 <= row.rail.clientWidth, "Every visible tab fits without clipping");
+  };
+  assertFits();
+  row.rail.clientWidth = 724;
+  dom.resizeObservers[0].callback();
+  dom.resizeObservers[0].callback();
+  dom.dispatchCapture("resize", row.rail);
+  assert.equal(dom.frames.size, 1, "Resize notifications coalesce to one frame");
+  dom.flushFrames();
+  assert.deepEqual(row.tabs.slice(0, 10).map(({ tab }) => dom.marker(tab)), Array(10).fill("64"));
+  assertFits();
+  row.rail.clientWidth = 723;
+  dom.dispatchCapture("resize", row.rail);
+  dom.flushFrames();
+  assert.equal(dom.marker(row.scroll, "scroll"), "true", "Below 64px per tab, scrolling overrides native scrollEnabled:false");
+  assert.deepEqual(row.tabs.slice(0, 10).map(({ tab }) => dom.marker(tab)), Array(10).fill("160"));
+  row.rail.clientWidth = 964;
+  dom.resizeObservers[0].callback();
+  dom.flushFrames();
+  assert.equal(dom.marker(row.scroll, "scroll"), null, "Scroll override is removed once tabs fit again");
+  assertFits();
+  assert.equal(dom.flushMutations(), 0, "Own marker changes do not schedule more mutations");
+  row.tabs[0].tab.setAttribute("style", "width: 68px");
+  assert.ok(dom.flushMutations() <= 2, "Native style changes settle without observer feedback");
+  removeWebProtection();
+  console.log("PASS Test 18: B, proportional shrink, exact minimum, scrolling fallback, resize and observer stability");
+}
+
+{
+  const dom = createTabWidthDom();
+  const row = dom.row({ hiddenCount: 20, fallback: true });
+  const removeWebProtection = dom.start();
+  assert.equal(dom.marker(row.tabs[0].tab), "160");
+  assert.equal(dom.marker(row.tabs[1].tab), "78", "C: native fallback's 160px short tab returns to its content width");
+  assert.equal(dom.marker(row.scroll, "scroll"), null, "Native scroll behavior needs no override when visible tabs fit");
+  assert.equal(row.scroll.computed.overflowX, "auto");
+  assert.equal(row.content.children.length, 22, "External + remains outside the sortable content");
+  removeWebProtection();
+  console.log("PASS Test 19: C, many hidden tabs with native horizontal-scroll fallback and external +");
+}
+
+{
+  const dom = createTabWidthDom();
+  const row = dom.row({ labels: [300, 40], hiddenCount: 1 });
+  const removeWebProtection = dom.start();
+  const attr = `data-${dom.head.children[0].id}-width`;
+  const scrollAttr = `data-${dom.head.children[0].id}-scroll`;
+  dom.hiddenIds.add("visible0");
+  dom.notify();
+  assert.equal(dom.marker(row.tabs[0].tab), "160", "Selected hidden-ID tab remains visible");
+  row.tabs[0].tab.setAttribute("aria-selected", "false");
+  dom.flushMutations();
+  assert.equal(dom.marker(row.tabs[0].tab), null, "Selection changes remove stale visible-tab widths");
+  dom.hiddenIds.add("visible1");
+  dom.notify();
+  assert.ok(row.tabs.every(({ tab }) => dom.marker(tab) === null), "A bar with no visible tabs has no width override");
+  dom.hiddenIds.clear();
+  dom.notify();
+  assert.ok(row.tabs.every(({ tab }) => dom.marker(tab) === null), "Unhide restores native widths for the whole bar");
+  assert.equal(dom.resizeObservers[0].targets.size, 0);
+  dom.hiddenIds.add("hidden0");
+  dom.notify();
+  assert.equal(dom.marker(row.tabs[0].tab), "160");
+  row.rail.clientWidth = 0;
+  dom.resizeObservers[0].callback();
+  dom.flushFrames();
+  assert.ok(row.tabs.every(({ tab }) => dom.marker(tab) === null), "Offscreen zero-width pane does not retain stale overrides");
+  row.rail.clientWidth = 964;
+  dom.resizeObservers[0].callback();
+  dom.flushFrames();
+  assert.equal(dom.marker(row.tabs[1].tab), "78");
+  dom.doc.body.children = [];
+  dom.mutations.push({ type: "childList", target: dom.doc.body, removedNodes: [row.nativeRow] });
+  dom.flushMutations();
+  assert.ok(row.tabs.every(({ tab }) => dom.marker(tab) === null), "Workspace replacement cleans detached tabs");
+  assert.equal(dom.resizeObservers[0].targets.size, 0);
+  const replacement = dom.row({ hiddenCount: 1, railWidth: 120 });
+  dom.flushMutations();
+  assert.equal(dom.marker(replacement.scroll, "scroll"), "true");
+  dom.resizeObservers[0].callback();
+  assert.equal(dom.frames.size, 1);
+  const lateFrame = [...dom.frames.values()][0];
+  removeWebProtection();
+  assert.equal(dom.head.children.length, 0, "Dispose removes the stylesheet");
+  assert.ok([...row.tabs, ...replacement.tabs].every(({ tab }) => tab.getAttribute(attr) === null));
+  assert.equal(replacement.scroll.getAttribute(scrollAttr), null);
+  assert.equal(dom.frames.size, 0, "Pending animation frame is canceled");
+  assert.equal(dom.subscribers.size, 0);
+  assert.ok(dom.mutationObservers.every((observer) => !observer.connected));
+  assert.ok(dom.resizeObservers.every((observer) => !observer.connected && observer.targets.size === 0));
+  assert.ok([...dom.windowCaptureListeners.values()].every((listeners) => listeners.length === 0), "All window listeners are removed");
+  lateFrame();
+  dom.mutationObservers[0].callback([{ target: replacement.nativeRow }]);
+  assert.equal(dom.head.children.length, 0, "Queued callbacks cannot reapply after dispose");
+  assert.equal(replacement.tabs[0].tab.getAttribute(attr), null);
+  console.log("PASS Test 20: D, selection, hide/unhide, workspace replacement, offscreen pane and complete disposal");
+}
+
+{
+  const dom = createTabWidthDom();
+  const row = dom.row({ hiddenCount: 0 });
+  const first = dom.start();
+  const nativeStyles = JSON.stringify(row.tabs.map(({ tab }) => tab.style));
+  dom.dispatchCapture("resize", row.rail);
+  dom.flushFrames();
+  row.tabs[1].tab.setAttribute("aria-label", "renamed native tab");
+  dom.flushMutations();
+  assert.equal(JSON.stringify(row.tabs.map(({ tab }) => tab.style)), nativeStyles);
+  assert.ok(row.tabs.every(({ tab }) => dom.marker(tab) === null));
+  assert.equal(dom.marker(row.scroll, "scroll"), null);
+  dom.hiddenIds.add("visible0");
+  dom.notify();
+  assert.ok(row.tabs.every(({ tab }) => dom.marker(tab) === null), "Only a selected protected tab does not count as hidden");
+  dom.hiddenIds.clear();
+  dom.hiddenIds.add("visible1");
+  dom.notify();
+  const firstAttr = `data-${dom.head.children[0].id}-width`;
+  const second = installWebTabProtection({
+    getHiddenIds: () => dom.hiddenIds,
+    subscribe(fn) { dom.subscribers.add(fn); return () => dom.subscribers.delete(fn); },
+  }, { formatReopenedToast: String });
+  const secondAttr = `data-${dom.head.children[1].id}-width`;
+  assert.equal(row.tabs[0].tab.getAttribute(firstAttr), "160");
+  assert.equal(row.tabs[0].tab.getAttribute(secondAttr), "160");
+  first();
+  assert.equal(row.tabs[0].tab.getAttribute(firstAttr), null);
+  assert.equal(row.tabs[0].tab.getAttribute(secondAttr), "160", "One plugin instance cannot clean another instance's width marker");
+  second();
+  assert.equal(row.tabs[0].tab.getAttribute(secondAttr), null);
+  assert.equal(dom.head.children.length, 0);
+  console.log("PASS Test 21: Unaffected pane zero intervention and multiple plugin instances clean up independently");
+}
+
+{
+  const dom = createTabWidthDom();
+  const row = dom.row();
+  delete dom.win.requestAnimationFrame;
+  delete dom.win.cancelAnimationFrame;
+  delete dom.win.ResizeObserver;
+  const removeWebProtection = dom.start();
+  const attr = `data-${dom.head.children[0].id}-width`;
+  row.rail.clientWidth = 120;
+  dom.dispatchCapture("resize", row.rail);
+  await sleep(5);
+  assert.equal(dom.marker(row.scroll, "scroll"), "true", "Window resize and timer work without ResizeObserver/rAF");
+  dom.dispatchCapture("resize", row.rail);
+  removeWebProtection();
+  await sleep(5);
+  assert.equal(row.tabs[0].tab.getAttribute(attr), null);
+  assert.equal(dom.head.children.length, 0);
+  console.log("PASS Test 22: Window-resize/timer fallback and disposal before pending timer executes");
 }
 
 console.log("\nALL REGRESSION TESTS PASSED!");

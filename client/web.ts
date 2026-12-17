@@ -1,6 +1,7 @@
 import { Platform } from "react-native";
 import { PASEO_AGENT_PANEL_ID, QUALIFIED_BLANK_PANEL_ID } from "../shared/constants";
 import type { SafeTabsController, TabCloseScope } from "./controller";
+import { computeVisibleTabWidths } from "./tab-widths";
 
 interface DomRect {
   readonly width: number;
@@ -11,13 +12,18 @@ interface DomElement {
   readonly tagName: string;
   readonly parentElement: DomElement | null;
   readonly style: Record<string, string>;
+  readonly children: ArrayLike<DomElement>;
+  readonly clientWidth: number;
+  readonly scrollWidth: number;
   textContent: string | null;
   id: string;
   getAttribute(name: string): string | null;
   setAttribute(name: string, value: string): void;
+  removeAttribute(name: string): void;
   closest(selector: string): DomElement | null;
   querySelectorAll(selector: string): ArrayLike<DomElement>;
   getClientRects(): ArrayLike<DomRect>;
+  getBoundingClientRect(): DomRect;
   appendChild(child: DomElement): void;
   remove(): void;
   dispatchEvent?(event: unknown): boolean;
@@ -47,6 +53,12 @@ interface DomEventTarget {
   removeEventListener(type: string, listener: DomListener, capture?: boolean): void;
 }
 
+interface DomMutation {
+  readonly target: DomElement;
+  readonly addedNodes?: ArrayLike<DomElement>;
+  readonly removedNodes?: ArrayLike<DomElement>;
+}
+
 interface DomDocument extends DomEventTarget {
   readonly head: DomElement | null;
   readonly body: DomElement;
@@ -63,6 +75,18 @@ interface DomWindow {
   readonly navigator?: { readonly platform?: string; readonly userAgent?: string };
   addEventListener?(type: string, listener: DomListener, capture?: boolean): void;
   removeEventListener?(type: string, listener: DomListener, capture?: boolean): void;
+  getComputedStyle?(element: DomElement): Record<string, string>;
+  requestAnimationFrame?(callback: () => void): number;
+  cancelAnimationFrame?(id: number): void;
+  MutationObserver?: new (callback: (records: readonly DomMutation[]) => void) => {
+    observe(target: DomElement, options: unknown): void;
+    disconnect(): void;
+  };
+  ResizeObserver?: new (callback: () => void) => {
+    observe(target: DomElement): void;
+    unobserve(target: DomElement): void;
+    disconnect(): void;
+  };
 }
 
 declare const document: DomDocument;
@@ -155,6 +179,173 @@ function buildStyleSheet(hiddenIds: ReadonlySet<string>): string {
     );
   }
   return rules.join("\n");
+}
+
+const TABS_SCROLL_SELECTOR = '[data-testid="workspace-tabs-scroll"]';
+const TABS_ROW_SELECTOR = '[data-testid="workspace-tabs-row"]';
+// aria-selected excludes context menus, tooltips and modified-dot test IDs.
+const TAB_SELECTOR = '[data-testid^="workspace-tab-"][aria-selected]';
+
+function tabWidthStyleSheet(widthAttr: string, scrollAttr: string): string {
+  return Array.from({ length: 97 }, (_, index) => {
+    const width = index + 64;
+    return `[${widthAttr}="${width}"] { min-width: ${width}px !important; width: ${width}px !important; max-width: ${width}px !important; }`;
+  }).join("\n") + `\n[${scrollAttr}] { overflow-x: auto !important; touch-action: pan-x !important; }`;
+}
+
+function installVisibleTabWidths(
+  controller: SafeTabsController,
+  widthAttr: string,
+  scrollAttr: string,
+): { sync(): void; dispose(): void } {
+  const marked = new Set<DomElement>();
+  const scrolling = new Set<DomElement>();
+  const observed = new Set<DomElement>();
+  let disposed = false;
+  let frame: number | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const styles = (el: DomElement) => window.getComputedStyle?.(el);
+  const px = (value: string | undefined) => Number.parseFloat(value ?? "") || 0;
+  const width = (el: DomElement) => el.getBoundingClientRect().width;
+  const outerWidth = (el: DomElement) => width(el) + px(styles(el)?.marginLeft) + px(styles(el)?.marginRight);
+  const directChild = (el: DomElement, parent: DomElement): DomElement | null => {
+    let child: DomElement | null = el;
+    while (child && child.parentElement !== parent) child = child.parentElement;
+    return child;
+  };
+  const setMarker = (el: DomElement, attr: string, value: string) => {
+    if (el.getAttribute(attr) !== value) el.setAttribute(attr, value);
+  };
+  const clearStale = (previous: Set<DomElement>, current: Set<DomElement>, attr: string) => {
+    for (const el of previous) if (!current.has(el)) el.removeAttribute(attr);
+    previous.clear();
+    for (const el of current) previous.add(el);
+  };
+
+  const sync = () => {
+    if (disposed) return;
+    const nextMarked = new Set<DomElement>();
+    const nextScrolling = new Set<DomElement>();
+    const nextObserved = new Set<DomElement>();
+    const hiddenIds = controller.getHiddenIds();
+    for (const scroll of Array.from(document.querySelectorAll(TABS_SCROLL_SELECTOR))) {
+      const tabs = Array.from(scroll.querySelectorAll(TAB_SELECTOR));
+      const hidden = (tab: DomElement) => {
+        const id = tab.getAttribute("data-testid") ?? "";
+        return id === BLANK_TAB_TEST_ID || (
+          id.startsWith(AGENT_TAB_PREFIX) && hiddenIds.has(id.slice(AGENT_TAB_PREFIX.length)) &&
+          tab.getAttribute("aria-selected") !== "true"
+        );
+      };
+      if (!tabs.some(hidden)) continue;
+      const viewport = scroll.parentElement;
+      const content = scroll.children[0];
+      const row = scroll.closest(TABS_ROW_SELECTOR);
+      if (!viewport || !content || !row) continue;
+      nextObserved.add(viewport);
+      // The fit-content ScrollView's own width is already compressed. Its flex:1
+      // parent is the available rail, excluding Paseo's external toolbar actions.
+      const viewportWidth = viewport.clientWidth;
+      if (!(viewportWidth > 0)) continue;
+      const visible = tabs.filter((tab) => !hidden(tab) && tab.getClientRects().length > 0);
+      if (visible.length === 0) continue;
+      const measurementLayer = Array.from(row.children).find((child) => {
+        const style = styles(child);
+        // accessibilityElementsHidden is not forwarded as aria-hidden by RN Web.
+        return style?.position === "absolute" && style.opacity === "0" && style.pointerEvents === "none";
+      });
+      const measurements = measurementLayer ? Array.from(measurementLayer.children) : [];
+      const labelWidths = visible.map((tab) => {
+        const handle = tab.querySelectorAll('[data-status-bucket]')[0];
+        const label = handle && Array.from(handle.children).find((child) =>
+          child.getAttribute("dir") === "auto",
+        );
+        const text = label?.textContent ?? "";
+        // Match text rather than DOM order: SortableInlineList can reorder while
+        // Paseo keeps its hidden label measurements in layout-state order.
+        const measured = measurements.find((item) => item.textContent === text && width(item) > 0);
+        if (measured) nextObserved.add(measured);
+        let naturalWidth = measured ? width(measured) : label?.scrollWidth;
+        if (!(naturalWidth && naturalWidth > 0)) {
+          // Loading labels or a changed native DOM still get a bounded estimate.
+          const title = text || tab.getAttribute("aria-label") || "";
+          const fontSize = label ? px(styles(label)?.fontSize) || 14 : 14;
+          naturalWidth = Array.from(title).reduce((sum, char) =>
+            sum + fontSize * (/[^\u0000-\u00ff]/.test(char) ? 1 : 0.6), 0);
+        }
+        return naturalWidth + (tab.querySelectorAll('[data-testid^="workspace-tab-modified-"]').length ? 12 : 0);
+      });
+      const contentStyle = styles(content);
+      let reserved = px(contentStyle?.paddingLeft) + px(contentStyle?.paddingRight);
+      const addButton = scroll.querySelectorAll('[data-testid="workspace-new-tab-button"]')[0];
+      const addSlot = addButton && directChild(addButton, content);
+      if (addSlot) reserved += outerWidth(addSlot);
+      for (const tab of visible) {
+        const slot = directChild(tab, content);
+        for (let el: DomElement | null = tab; el && el !== content; el = el.parentElement) {
+          const style = styles(el);
+          reserved += px(style?.marginLeft) + px(style?.marginRight);
+          if (el === slot) break;
+        }
+      }
+      const layout = computeVisibleTabWidths(labelWidths, viewportWidth - reserved);
+      visible.forEach((tab, index) => {
+        setMarker(tab, widthAttr, String(layout.widths[index]));
+        nextMarked.add(tab);
+      });
+      if (layout.requiresHorizontalScroll) {
+        setMarker(scroll, scrollAttr, "true");
+        nextScrolling.add(scroll);
+      }
+    }
+    clearStale(marked, nextMarked, widthAttr);
+    clearStale(scrolling, nextScrolling, scrollAttr);
+    for (const el of observed) if (!nextObserved.has(el)) resizeObserver?.unobserve(el);
+    for (const el of nextObserved) if (!observed.has(el)) resizeObserver?.observe(el);
+    observed.clear();
+    for (const el of nextObserved) observed.add(el);
+  };
+  const schedule = () => {
+    if (disposed || frame !== null || timer !== null) return;
+    const run = () => { frame = null; timer = null; sync(); };
+    if (window.requestAnimationFrame && window.cancelAnimationFrame) {
+      frame = window.requestAnimationFrame(run);
+    } else {
+      timer = setTimeout(run, 0);
+    }
+  };
+  const resizeObserver = window.ResizeObserver ? new window.ResizeObserver(schedule) : null;
+  // Our width/scroll attributes are deliberately absent. React's inline width,
+  // title, selection, DOM replacement and theme changes still trigger a pass.
+  const containsRow = (node: DomElement) => node.getAttribute?.("data-testid") === "workspace-tabs-row" ||
+    Boolean(node.querySelectorAll?.(TABS_ROW_SELECTOR).length);
+  const mutationObserver = window.MutationObserver ? new window.MutationObserver((records) => {
+    // Terminal output and other unrelated body mutations do not need layout reads.
+    if (records.some(({ target, addedNodes, removedNodes }) =>
+      (typeof target.closest === "function" ? target : target.parentElement)?.closest(TABS_ROW_SELECTOR) ||
+      containsRow(target) || Array.from(addedNodes ?? []).some(containsRow) ||
+      Array.from(removedNodes ?? []).some(containsRow),
+    )) sync();
+  }) : null;
+  mutationObserver?.observe(document.body, {
+    subtree: true, childList: true, characterData: true, attributes: true,
+    attributeFilter: ["data-testid", "aria-selected", "aria-label", "style", "class", "hidden", "dir"],
+  });
+  window.addEventListener?.("resize", schedule);
+  return {
+    sync,
+    dispose() {
+      disposed = true;
+      mutationObserver?.disconnect();
+      resizeObserver?.disconnect();
+      window.removeEventListener?.("resize", schedule);
+      if (frame !== null) window.cancelAnimationFrame?.(frame);
+      if (timer !== null) clearTimeout(timer);
+      clearStale(marked, new Set(), widthAttr);
+      clearStale(scrolling, new Set(), scrollAttr);
+      observed.clear();
+    },
+  };
 }
 
 function isMacPlatform(): boolean {
@@ -475,7 +666,11 @@ export function installWebTabProtection(
   }
 
   const instanceStyleId = `paseo-safe-tabs-style-${nextStyleInstanceId++}`;
+  const widthAttr = `data-${instanceStyleId}-width`;
+  const scrollAttr = `data-${instanceStyleId}-scroll`;
+  const widthStyles = tabWidthStyleSheet(widthAttr, scrollAttr);
   let styleElement: DomElement | null = null;
+  const tabWidths = installVisibleTabWidths(controller, widthAttr, scrollAttr);
 
   const ensureStyleElement = (): DomElement => {
     if (styleElement && styleElement.parentElement) return styleElement;
@@ -494,7 +689,9 @@ export function installWebTabProtection(
 
   const syncStyles = () => {
     const style = ensureStyleElement();
-    style.textContent = buildStyleSheet(controller.getHiddenIds());
+    const text = `${buildStyleSheet(controller.getHiddenIds())}\n${widthStyles}`;
+    if (style.textContent !== text) style.textContent = text;
+    tabWidths.sync();
   };
 
   syncStyles();
@@ -728,6 +925,7 @@ export function installWebTabProtection(
 
   return () => {
     unsubscribeStore();
+    tabWidths.dispose();
     captureTarget.removeEventListener("pointerdown", handlePressStart, true);
     captureTarget.removeEventListener("mousedown", handlePressStart, true);
     captureTarget.removeEventListener("pointerup", handlePressEnd, true);
