@@ -11,6 +11,17 @@ import { SafeTabsController } from "../client/controller.ts";
 import { installWebTabProtection } from "../client/web.ts";
 import { computeVisibleTabWidths } from "../client/tab-widths.ts";
 
+function loadTestModule(path, modules) {
+  const filename = new URL(path, import.meta.url);
+  const { outputText } = ts.transpileModule(readFileSync(filename, "utf8"), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
+  });
+  const require = createRequire(filename);
+  const exports = {};
+  compileFunction(outputText, ["require", "exports"])((name) => modules[name] ?? require(name), exports);
+  return exports;
+}
+
 function createMockDom(initialPathname) {
   const windowCaptureListeners = new Map();
   const docCaptureListeners = new Map();
@@ -1614,6 +1625,243 @@ const fileTab = { id: "file", paneId: "main", panelId: "paseo/file", params: {} 
   assert.equal(row.tabs[0].tab.getAttribute(attr), null);
   assert.equal(dom.head.children.length, 0);
   console.log("PASS Test 22: Window-resize/timer fallback and disposal before pending timer executes");
+}
+
+{
+  const { messages } = loadTestModule("../client/i18n.ts", {
+    "@getpaseo/plugin/client": { defineTranslations: (translations) => translations },
+  });
+  const workspaceId = "popover-workspace";
+  const agents = ["hidden-new", "open-new", "hidden-old", "open-old"].map((id, index) => ({
+    id, title: id, provider: "codex", hostId: "host", workspaceId, background: false,
+    parentAgent: null, lastActivityAt: String(4 - index),
+    ref: { id, hostId: "host", key: `host:${id}` },
+  }));
+  let input = agents;
+  const hiddenIds = new Set(["hidden-new", "hidden-old"]);
+  const calls = { hidden: [], shown: [], archived: [], toast: [], errors: [], workspace: [] };
+  let closed = 0;
+  let archiveFailure;
+  let locale = "en";
+  const t = (key, values = {}) => key.split(".")
+    .reduce((value, part) => value[part], messages.resources[locale])
+    .replace(/\{\{(\w+)\}\}/g, (_, name) => String(values[name]));
+  const controller = {
+    hideAgentWindow: (args) => calls.hidden.push(args),
+    showAgentWindow: (args) => calls.shown.push(args),
+  };
+  const { HeaderSessionsPopover } = loadTestModule("../client/header-popover.tsx", {
+    "@getpaseo/plugin/client": {
+      useTranslation: () => ({ t }),
+      useAgent: (ref) => agents.find((agent) => agent.id === ref.id),
+      useAgents: ({ hosts, where, orderBy }) => {
+        assert.deepEqual(hosts, ["host"]);
+        assert.deepEqual(orderBy, ["lastActivityAt", "desc"]);
+        assert.equal(where({ ...agents[0], background: true }), false);
+        assert.equal(where({ ...agents[0], workspaceId: "other" }), false);
+        assert.equal(where({ ...agents[0], parentAgent: { id: "parent" } }), false);
+        return input.filter(where).map((agent) => agent.ref);
+      },
+      usePaseo: () => ({ agents: { ref: (ref) => ({ archive: async () => {
+        calls.archived.push(ref);
+        if (archiveFailure !== undefined) throw archiveFailure;
+      } }) } }),
+    },
+    "@getpaseo/plugin/client/ui": {
+      Icon: "Icon", ProviderIcon: "ProviderIcon", ScrollView: "ScrollView",
+      useToast: () => ({ show: (value) => calls.toast.push(value), error: (value) => calls.errors.push(value) }),
+    },
+    "react-native": { Pressable: "Pressable", Text: "Text", View: "View" },
+    "./controller": { useHiddenAgentIds: () => hiddenIds, useSafeTabsController: () => controller },
+    "./i18n": { messages },
+    "./web": { reportActiveWorkspaceId: (id) => calls.workspace.push(id) },
+  });
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  let root;
+  try {
+    for (locale of ["en", "zh-CN"]) {
+      for (const appearance of ["light", "dark"]) {
+        const colors = Object.fromEntries([
+          "surface0", "surface1", "surface2", "border", "foreground", "foregroundMuted",
+          "accent", "accentForeground", "statusSuccess", "statusWarning", "statusDanger",
+        ].map((token) => [token, `${appearance}-${token}`]));
+        const element = () => React.createElement(HeaderSessionsPopover, {
+          workspaceId, host: { id: "host" }, theme: { colors }, close: () => { closed++; },
+        });
+        const textValues = () => root.root.findAllByType("Text").map((node) => node.props.children);
+        const button = (key, title) => root.root.findByProps({
+          accessibilityLabel: t(key, { title }),
+        });
+        const row = (id) => button("popover.openWindowA11y", id).parent;
+        const separators = () => root.root.findAllByType("View")
+          .filter((node) => node.props.style?.borderTopWidth === 1);
+        const press = async (key, title) => { await act(() => { button(key, title).props.onPress(); }); };
+        input = agents;
+        await act(() => { root = create(element()); });
+        assert.deepEqual(textValues(), [
+          t("popover.heading"), t("popover.hiddenSummary", { count: 2 }),
+          t("popover.sectionOpen", { count: 2 }), "open-new", "open-old",
+          t("popover.sectionHidden", { count: 2 }), "hidden-new", "hidden-old",
+        ], "Group headings carry translated counts; rows preserve the source order within groups without state text");
+        assert.equal(separators().length, 1);
+        assert.equal(separators()[0].props.style.borderTopColor, colors.border);
+        assert.ok(separators()[0].props.style.marginTop > 0);
+        assert.ok(separators()[0].props.style.paddingTop > 0);
+        for (const agent of agents) {
+          const hidden = hiddenIds.has(agent.id);
+          const item = row(agent.id);
+          const style = item.props.style;
+          assert.equal(style.backgroundColor, hidden ? "transparent" : colors.surface2);
+          assert.equal(style.borderColor, hidden ? "transparent" : colors.border);
+          assert.equal(style.borderWidth, 1);
+          assert.equal(style.borderRadius, 6);
+          assert.equal(item.findByType("ProviderIcon").parent.props.style.opacity, hidden ? 0.45 : 1);
+          const title = item.findByType("Text");
+          assert.equal(title.props.style.color, hidden ? colors.foregroundMuted : colors.foreground);
+          assert.equal(title.props.style.fontWeight, hidden ? "400" : "600");
+          assert.equal(title.props.style.opacity, undefined);
+          const dot = item.findAllByType("View").find((node) => node.props.style?.width === 6);
+          assert.equal(dot.props.style.height, 6);
+          assert.equal(dot.props.style.backgroundColor, hidden ? "transparent" : colors.statusSuccess);
+          assert.deepEqual(item.findAllByType("Icon").map((node) => [node.props.name, node.props.color]), [
+            [hidden ? "Eye" : "EyeOff", colors.foregroundMuted], ["Archive", colors.foregroundMuted],
+          ]);
+        }
+        const openStyle = row("open-new").props.style;
+        const hiddenStyle = row("hidden-new").props.style;
+        for (const property of ["paddingHorizontal", "paddingVertical", "gap", "borderWidth"]) {
+          assert.equal(openStyle[property], hiddenStyle[property], "Visible and hidden rows keep matching alignment");
+        }
+        const closeBefore = closed;
+        await press("popover.hideWindowA11y", "open-new");
+        assert.deepEqual(calls.hidden.at(-1), { workspaceId, agentId: "open-new" });
+        assert.equal(closed, closeBefore, "Hiding leaves the popover open");
+        await press("popover.restoreWindowA11y", "hidden-new");
+        await press("popover.openWindowA11y", "hidden-old");
+        await press("popover.openWindowA11y", "open-new");
+        assert.deepEqual(calls.shown.slice(-3), ["hidden-new", "hidden-old", "open-new"]
+          .map((agentId) => ({ workspaceId, agentId })));
+        assert.equal(closed, closeBefore + 3, "Row and Eye clicks restore and close the popover");
+        await press("popover.archiveSessionA11y", "hidden-new");
+        assert.deepEqual(calls.archived.at(-1), agents[0].ref);
+        assert.equal(calls.toast.at(-1), t("toast.archivedSession", { title: "hidden-new" }));
+        for (archiveFailure of [new Error("archive failed"), "unknown failure"]) {
+          await press("popover.archiveSessionA11y", "open-new");
+          assert.equal(calls.errors.at(-1), archiveFailure instanceof Error ? archiveFailure.message : t("common.archiveFailed"));
+        }
+        archiveFailure = undefined;
+        assert.equal(closed, closeBefore + 3, "Archiving leaves the popover open");
+        for (const hidden of [false, true]) {
+          input = agents.filter((agent) => hiddenIds.has(agent.id) === hidden).slice(0, hidden ? 2 : 1);
+          await act(() => { root.update(element()); });
+          assert.deepEqual(textValues(), [
+            t("popover.heading"), hidden ? t("popover.hiddenSummary", { count: 2 }) : t("popover.allVisible"),
+            t(hidden ? "popover.sectionHidden" : "popover.sectionOpen", { count: input.length }),
+            ...input.map((agent) => agent.title),
+          ], "Single groups display only their own heading and actual count");
+          assert.equal(separators().length, 0, "A single group needs no separator");
+        }
+        input = [];
+        await act(() => { root.update(element()); });
+        assert.deepEqual(textValues(), [t("popover.heading"), t("popover.allVisible"), t("popover.empty")]);
+        await act(() => { root.unmount(); });
+        root = undefined;
+      }
+    }
+    assert.deepEqual(calls.workspace, Array(4).fill(workspaceId), "The active workspace is reported once per mount");
+  } finally {
+    await act(() => root?.unmount());
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+  }
+  console.log("PASS Test 23: Popover groups, translations, theme tokens, alignment and hide/restore/archive interactions");
+}
+
+{
+  const workspaceId = "visual-workspace";
+  const workspace = { id: workspaceId, key: `host:${workspaceId}`, hostId: "host", name: "Workspace",
+    project: { id: "project", key: "host:project", hostId: "host" } };
+  const agents = ["open", "hidden"].map((id) => ({
+    id, title: id, workspaceId, workspace, hostId: "host", provider: "codex", parentAgent: null,
+    ref: { id, hostId: "host", key: `host:${id}` }, status: "idle", backgroundWork: { count: 0 },
+  }));
+  const colors = Object.fromEntries(["surface0", "surface1", "surface2", "border", "foreground", "foregroundMuted", "statusSuccess"]
+    .map((token) => [token, token]));
+  const shown = [];
+  const archived = [];
+  const modules = {
+    "@getpaseo/plugin/client": {
+      useTranslation: () => ({ t: (key, values = {}) => `${key}:${values.title ?? ""}` }),
+      useWorkspace: () => workspace,
+      useProjects: () => [workspace.project],
+      useWorkspaces: ({ where }) => where(workspace) ? [workspace] : [],
+      useAgents: ({ where }) => agents.filter(where).map((agent) => agent.ref),
+      useAgent: (ref) => agents.find((agent) => agent.id === ref.id),
+      usePaseo: () => ({ agents: { ref: (ref) => ({ archive: async () => { archived.push(ref); } }) } }),
+    },
+    "@getpaseo/plugin/client/ui": {
+      Icon: "Icon", ProviderIcon: "ProviderIcon", ScrollView: "ScrollView",
+      Modal: Object.assign((props) => React.createElement("Modal", props), { Content: "ModalContent" }),
+      useToast: () => ({ show() {}, error() {} }),
+    },
+    "react-native": { Pressable: "Pressable", Text: "Text", View: "View" },
+    "./controller": {
+      useSafeTabsController: () => ({ noteWorkspaceId() {}, showAgentWindow: (args) => shown.push(args) }),
+      useHiddenAgentIds: () => new Set(["hidden"]),
+    },
+    "./web": { reportActiveWorkspaceId() {} },
+    "./i18n": { messages: {} },
+  };
+  const { WorkspaceSessionsPanel } = loadTestModule("../client/blank-panel.tsx", modules);
+  const { SessionsSidebarView } = loadTestModule("../client/sidebar-view.tsx", modules);
+  let root;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  try {
+    await act(() => { root = create(React.createElement(WorkspaceSessionsPanel, {
+      workspaceId, host: { id: "host" }, theme: { colors }, layout: {},
+    })); });
+    for (const agent of agents) {
+      const hidden = agent.id === "hidden";
+      const card = root.root.findByProps({ accessibilityLabel: `blank.reopenCardA11y:${agent.id}` });
+      assert.equal(card.props.style.backgroundColor, hidden ? colors.surface0 : colors.surface1);
+      assert.equal(card.props.style.borderColor, colors.border);
+      assert.equal(card.findByType("ProviderIcon").parent.props.style.opacity, hidden ? 0.5 : 1);
+      const title = card.findAllByType("Text").find((node) => node.props.children === agent.id);
+      assert.equal(title.props.style.color, hidden ? colors.foregroundMuted : colors.foreground);
+      assert.equal(title.props.style.fontWeight, hidden ? "500" : "600");
+      const dot = card.findAllByType("View").find((node) => node.props.style?.width === 6);
+      assert.equal(dot.props.style.backgroundColor, hidden ? "transparent" : colors.statusSuccess);
+      await act(() => { card.props.onPress(); });
+      assert.deepEqual(shown.at(-1), { workspaceId, agentId: agent.id });
+    }
+    await act(() => { root.unmount(); });
+    await act(() => { root = create(React.createElement(SessionsSidebarView, {
+      active: { workspace, agent: agents[0].ref }, theme: { colors }, navigation: { openAgent() {} },
+    })); });
+    for (const agent of agents) {
+      const hidden = agent.id === "hidden";
+      const button = root.root.findByProps({ accessibilityLabel: `sidebar.openSessionA11y:${agent.id}` });
+      const row = button.parent;
+      const title = row.findAllByType("Text").find((node) => node.props.children === agent.id);
+      assert.equal(title.props.style.color, hidden ? colors.foregroundMuted : colors.foreground);
+      assert.equal(row.findByType("ProviderIcon").parent.props.style.opacity, hidden ? 0.45 : 1);
+      const archive = row.findByProps({ accessibilityLabel: `sidebar.archiveSessionA11y:${agent.id}` });
+      assert.equal(archive.findByType("Icon").props.color, colors.foregroundMuted);
+      for (let ancestor = archive; ancestor; ancestor = ancestor.parent) {
+        assert.ok(ancestor.props.style?.opacity === undefined || ancestor.props.style.opacity === 1,
+          "The archive action must not inherit hidden-row opacity");
+      }
+      await act(() => { button.props.onPress(); });
+      assert.equal(shown.at(-1).agentId, agent.id);
+      assert.equal(shown.at(-1).workspaceId, workspaceId);
+      assert.equal(typeof shown.at(-1).navigate, "function");
+      await act(() => { archive.props.onPress(); });
+      assert.deepEqual(archived.at(-1), agent.ref);
+    }
+  } finally {
+    await act(() => root?.unmount());
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+  }
+  console.log("PASS Test 24: Overview cards and sidebar rows distinguish hidden sessions without dimming archive controls");
 }
 
 console.log("\nALL REGRESSION TESTS PASSED!");

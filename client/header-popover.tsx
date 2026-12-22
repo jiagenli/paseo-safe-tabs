@@ -45,6 +45,8 @@ function PopoverAgentItem({
         paddingVertical: 6,
         paddingHorizontal: 8,
         borderRadius: 6,
+        borderWidth: 1,
+        borderColor: isHidden ? "transparent" : theme.colors.border,
         backgroundColor: isHidden ? "transparent" : theme.colors.surface2,
       }}
     >
@@ -62,20 +64,27 @@ function PopoverAgentItem({
           gap: 8,
         }}
       >
-        <ProviderIcon provider={agent.provider} hostId={agent.hostId} size={14} />
+        <View
+          style={{
+            width: 6,
+            height: 6,
+            borderRadius: 3,
+            backgroundColor: isHidden ? "transparent" : theme.colors.statusSuccess,
+          }}
+        />
+        <View style={{ opacity: isHidden ? 0.45 : 1 }}>
+          <ProviderIcon provider={agent.provider} hostId={agent.hostId} size={14} />
+        </View>
         <Text
           numberOfLines={1}
           style={{
             flex: 1,
-            color: theme.colors.foreground,
+            color: isHidden ? theme.colors.foregroundMuted : theme.colors.foreground,
             fontSize: 12,
-            opacity: isHidden ? 0.68 : 1,
+            fontWeight: isHidden ? "400" : "600",
           }}
         >
           {title}
-        </Text>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-          {isHidden ? t("popover.stateHidden") : t("popover.stateOpen")}
         </Text>
       </Pressable>
 
@@ -100,7 +109,7 @@ function PopoverAgentItem({
           }}
           style={{ padding: 4 }}
         >
-          <Icon name="Eye" size={13} color={theme.colors.accent} />
+          <Icon name="Eye" size={13} color={theme.colors.foregroundMuted} />
         </Pressable>
       )}
 
@@ -147,7 +156,35 @@ export function HeaderSessionsPopover({
     reportActiveWorkspaceId(workspaceId);
   }, [workspaceId]);
 
-  const hiddenCount = rootAgents.filter((ref) => hiddenIds.has(ref.id)).length;
+  const openAgents = rootAgents.filter((ref) => !hiddenIds.has(ref.id));
+  const hiddenAgents = rootAgents.filter((ref) => hiddenIds.has(ref.id));
+  const hiddenCount = hiddenAgents.length;
+
+  const renderSection = (title: string, references: readonly AgentRef[]) => (
+    <View style={{ gap: 4 }}>
+      <Text
+        style={{
+          color: theme.colors.foregroundMuted,
+          fontSize: 11,
+          fontWeight: "600",
+          paddingHorizontal: 4,
+          paddingTop: 2,
+        }}
+      >
+        {title}
+      </Text>
+      {references.map((ref) => (
+        <PopoverAgentItem
+          key={ref.key}
+          reference={ref}
+          workspaceId={workspaceId}
+          isHidden={hiddenIds.has(ref.id)}
+          close={close}
+          theme={theme}
+        />
+      ))}
+    </View>
+  );
 
   return (
     <View
@@ -173,16 +210,27 @@ export function HeaderSessionsPopover({
 
       <ScrollView contentContainerStyle={{ gap: 4 }}>
         {rootAgents.length > 0 ? (
-          rootAgents.map((ref) => (
-            <PopoverAgentItem
-              key={ref.key}
-              reference={ref}
-              workspaceId={workspaceId}
-              isHidden={hiddenIds.has(ref.id)}
-              close={close}
-              theme={theme}
-            />
-          ))
+          <>
+            {openAgents.length > 0
+              ? renderSection(t("popover.sectionOpen", { count: openAgents.length }), openAgents)
+              : null}
+            {hiddenAgents.length > 0 ? (
+              <View
+                style={{
+                  gap: 4,
+                  marginTop: openAgents.length > 0 ? 4 : 0,
+                  paddingTop: openAgents.length > 0 ? 8 : 0,
+                  borderTopWidth: openAgents.length > 0 ? 1 : 0,
+                  borderTopColor: theme.colors.border,
+                }}
+              >
+                {renderSection(
+                  t("popover.sectionHidden", { count: hiddenAgents.length }),
+                  hiddenAgents,
+                )}
+              </View>
+            ) : null}
+          </>
         ) : (
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, paddingVertical: 8 }}>
             {t("popover.empty")}

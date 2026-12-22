@@ -59,17 +59,27 @@ function SessionCard({
         borderRadius: 10,
         borderWidth: 1,
         borderColor: theme.colors.border,
-        backgroundColor: theme.colors.surface1,
+        backgroundColor: isHidden ? theme.colors.surface0 : theme.colors.surface1,
       }}
     >
-      <ProviderIcon provider={agent.provider} hostId={agent.hostId} size={16} />
+      <View
+        style={{
+          width: 6,
+          height: 6,
+          borderRadius: 3,
+          backgroundColor: isHidden ? "transparent" : theme.colors.statusSuccess,
+        }}
+      />
+      <View style={{ opacity: isHidden ? 0.5 : 1 }}>
+        <ProviderIcon provider={agent.provider} hostId={agent.hostId} size={16} />
+      </View>
       <View style={{ flex: 1, gap: 2 }}>
         <Text
           numberOfLines={1}
           style={{
-            color: theme.colors.foreground,
+            color: isHidden ? theme.colors.foregroundMuted : theme.colors.foreground,
             fontSize: 13,
-            fontWeight: "600",
+            fontWeight: isHidden ? "500" : "600",
           }}
         >
           {title}

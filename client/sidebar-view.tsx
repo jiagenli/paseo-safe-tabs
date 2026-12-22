@@ -131,7 +131,6 @@ function AgentSidebarRow({
         paddingRight: 6,
         borderRadius: 6,
         backgroundColor: isSelected ? view.theme.colors.surface2 : "transparent",
-        opacity: isHidden ? 0.62 : 1,
       }}
     >
       <Pressable
@@ -154,12 +153,14 @@ function AgentSidebarRow({
             backgroundColor: dotColor,
           }}
         />
-        <ProviderIcon provider={agent.provider} hostId={agent.hostId} size={13} />
+        <View style={{ opacity: isHidden ? 0.45 : 1 }}>
+          <ProviderIcon provider={agent.provider} hostId={agent.hostId} size={13} />
+        </View>
         <Text
           numberOfLines={1}
           style={{
             flex: 1,
-            color: view.theme.colors.foreground,
+            color: isHidden ? view.theme.colors.foregroundMuted : view.theme.colors.foreground,
             fontSize: 12,
             lineHeight: 16,
           }}
