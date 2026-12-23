@@ -9,6 +9,7 @@ export const messages = defineTranslations({
         currentWorkspace: "Current workspace",
         cancel: "Cancel",
         archiveFailed: "Failed to archive",
+        subagent: "Sub",
       },
       contributions: {
         sidebarTitle: "Session tree (safe tab close)",
@@ -57,7 +58,7 @@ export const messages = defineTranslations({
         subagentsMeta: " · {{count}} subagent(s)",
         hiddenMeta: " · Window hidden",
         emptyWorkspace:
-          "No active root sessions in this workspace. Press Cmd/Ctrl+T or Cmd/Ctrl+Shift+A to start one.",
+          "No active sessions in this workspace. Press Cmd/Ctrl+T or Cmd/Ctrl+Shift+A to start one.",
       },
       popover: {
         heading: "Workspace session windows",
@@ -71,7 +72,7 @@ export const messages = defineTranslations({
         sectionHidden: "Hidden · {{count}}",
         stateHidden: "Hidden",
         stateOpen: "Open",
-        empty: "No active root sessions",
+        empty: "No active sessions",
       },
     },
     "zh-CN": {
@@ -81,6 +82,7 @@ export const messages = defineTranslations({
         currentWorkspace: "当前工作区",
         cancel: "取消",
         archiveFailed: "归档失败",
+        subagent: "子",
       },
       contributions: {
         sidebarTitle: "会话树（窗口与归档分离）",
@@ -125,7 +127,7 @@ export const messages = defineTranslations({
         statusIdle: "空闲待命",
         subagentsMeta: " · 关联 {{count}} 个子 Agent",
         hiddenMeta: " · 窗口已收起",
-        emptyWorkspace: "当前工作区暂无活跃主会话，按 Cmd/Ctrl+T 或 Cmd/Ctrl+Shift+A 新建对话。",
+        emptyWorkspace: "当前工作区暂无活跃会话，按 Cmd/Ctrl+T 或 Cmd/Ctrl+Shift+A 新建对话。",
       },
       popover: {
         heading: "本工作区会话窗口",
@@ -139,7 +141,7 @@ export const messages = defineTranslations({
         sectionHidden: "已收起 · {{count}}",
         stateHidden: "已收起",
         stateOpen: "打开中",
-        empty: "暂无活跃主会话",
+        empty: "暂无活跃会话",
       },
     },
   },

@@ -8,7 +8,7 @@ import {
 } from "@getpaseo/plugin/client";
 
 type JsonValue = PluginAgentSnapshot["metadata"][string];
-import { createContext, useContext, useSyncExternalStore } from "react";
+import { createContext, useContext, useEffect, useSyncExternalStore } from "react";
 import {
   BLANK_PANEL_ID,
   HIDDEN_AT_METADATA_KEY,
@@ -29,6 +29,7 @@ import {
   type WorkspaceSyncState,
 } from "./layout-policy";
 import { observeListWithRetry } from "./observe";
+import { isActiveWorkspaceSession, parentSessionId, workspaceSessionPredicate } from "./workspace-sessions";
 
 export type TabCloseScope = "single" | "others" | "before" | "after";
 
@@ -38,6 +39,7 @@ export interface ObservedAgentRecord {
   readonly title: string | null;
   readonly archivedAt: string | null;
   readonly parentAgentId: string | null;
+  readonly background: boolean;
   readonly metadata: Readonly<Record<string, JsonValue>>;
 }
 
@@ -166,6 +168,7 @@ export class SafeTabsController {
   private suppressLayoutReconcileDepth = 0;
   private snapshotReady = false;
   private hiddenSnapshot: ReadonlySet<string> = new Set();
+  private revision = 0;
   private stopped = false;
 
   constructor(client: PluginClientContext) {
@@ -181,6 +184,33 @@ export class SafeTabsController {
   };
 
   readonly getHiddenIds = (): ReadonlySet<string> => this.hiddenSnapshot;
+  readonly getRevision = (): number => this.revision;
+
+  getOpenAgentTabIds(workspaceId: string): ReadonlySet<string> {
+    const state = this.availableLayout(workspaceId)?.get();
+    if (!state) return new Set();
+    const paneTabIds = new Set(state.panes.flatMap((pane) => pane.tabIds));
+    return new Set(state.tabs.flatMap((tab) => {
+      const id = tabAgentId(tab);
+      const isShown = paneTabIds.has(tab.id) || state.focusedTabId === tab.id;
+      return id && isShown && !this.isTabPendingClose(workspaceId, tab.id) ? [id] : [];
+    }));
+  }
+
+  private notifySubscribers(): void {
+    this.revision += 1;
+    for (const listener of this.listeners) listener();
+  }
+
+  private hiddenWorkspaceSessions(workspaceId: string): ObservedAgentRecord[] {
+    const active = [...this.agents.values()].filter((agent) => isActiveWorkspaceSession(agent, workspaceId));
+    const belongs = workspaceSessionPredicate({
+      workspaceId,
+      activeAgentIds: new Set(active.map((agent) => agent.id)),
+      hiddenIds: this.hiddenSnapshot,
+    });
+    return active.filter((agent) => belongs(agent) && this.isHidden(agent.id));
+  }
 
   isSnapshotReady(): boolean {
     return this.snapshotReady;
@@ -217,15 +247,10 @@ export class SafeTabsController {
 
   countHiddenInWorkspace(workspaceId: string): number {
     if (!workspaceId) return 0;
-    let hiddenCount = 0;
+    let hiddenCount = this.hiddenWorkspaceSessions(workspaceId).length;
     for (const id of this.hiddenSnapshot) {
       const record = this.agents.get(id);
-      if (record) {
-        if (!record.archivedAt && !record.parentAgentId && record.workspaceId === workspaceId) {
-          hiddenCount += 1;
-        }
-        continue;
-      }
+      if (record) continue;
       const fallbackWorkspaceId =
         this.overrides.get(id)?.workspaceId ?? this.knownWorkspaceByAgentId.get(id) ?? null;
       if (fallbackWorkspaceId === workspaceId) {
@@ -269,13 +294,7 @@ export class SafeTabsController {
   ): Promise<boolean> {
     if (!options.wasAlreadyActive) return false;
 
-    const hidden: ObservedAgentRecord[] = [];
-    for (const record of this.agents.values()) {
-      if (record.archivedAt || record.parentAgentId) continue;
-      if (record.workspaceId === workspaceId && this.isHidden(record.id)) {
-        hidden.push(record);
-      }
-    }
+    const hidden = this.hiddenWorkspaceSessions(workspaceId);
     hidden.sort((a, b) => this.resolveHiddenAt(b) - this.resolveHiddenAt(a));
 
     let targetId: string | null = hidden[0]?.id ?? null;
@@ -659,7 +678,7 @@ export class SafeTabsController {
   async reopenLastHidden(preferredWorkspaceId?: string | null): Promise<ObservedAgentRecord | null> {
     let best: { record: ObservedAgentRecord; hiddenAt: number } | null = null;
     for (const record of this.agents.values()) {
-      if (record.archivedAt || !record.workspaceId) continue;
+      if (!record.workspaceId || !isActiveWorkspaceSession(record, record.workspaceId)) continue;
       if (preferredWorkspaceId && record.workspaceId !== preferredWorkspaceId) continue;
       if (!this.isHidden(record.id)) continue;
       const hiddenAt = this.resolveHiddenAt(record);
@@ -683,6 +702,7 @@ export class SafeTabsController {
             title: null,
             archivedAt: null,
             parentAgentId: null,
+            background: false,
             metadata: {},
           },
           hiddenAt,
@@ -906,6 +926,7 @@ export class SafeTabsController {
     if (!resolved) return;
     const unsubscribe = resolved.subscribe(() => {
       if (this.workspaceEntries.has(workspaceId)) this.reconcileWorkspace(workspaceId, "layout-change");
+      this.notifySubscribers();
     });
     const restoredBlankTabIds = resolved.get().tabs
       .filter((tab) => tab.panelId === QUALIFIED_BLANK_PANEL_ID)
@@ -1071,7 +1092,7 @@ export class SafeTabsController {
     }, delayMs);
   }
 
-  private recomputeSnapshot(): void {
+  private recomputeSnapshot(recordsChanged = false): void {
     const now = Date.now();
     const next = new Set<string>();
 
@@ -1104,11 +1125,9 @@ export class SafeTabsController {
       }
     }
 
-    if (setsEqual(this.hiddenSnapshot, next)) return;
-    this.hiddenSnapshot = next;
-    for (const listener of this.listeners) {
-      listener();
-    }
+    const hiddenChanged = !setsEqual(this.hiddenSnapshot, next);
+    if (hiddenChanged) this.hiddenSnapshot = next;
+    if (hiddenChanged || recordsChanged) this.notifySubscribers();
   }
 
   private upsertAgent(raw: {
@@ -1117,6 +1136,7 @@ export class SafeTabsController {
     title?: string | null;
     archivedAt?: string | null;
     parentAgentId?: string | null;
+    background?: boolean;
     labels?: Record<string, string> | null;
     metadata?: Record<string, JsonValue> | null;
   }): void {
@@ -1126,13 +1146,13 @@ export class SafeTabsController {
       this.knownWorkspaceByAgentId.set(raw.id, workspaceId);
       this.ensureWorkspaceWatched(workspaceId);
     }
-    const parentFromLabel = raw.labels?.["paseo.parent-agent-id"] ?? null;
     const record: ObservedAgentRecord = {
       id: raw.id,
       workspaceId,
       title: raw.title ?? null,
       archivedAt: raw.archivedAt ?? null,
-      parentAgentId: raw.parentAgentId ?? parentFromLabel,
+      parentAgentId: parentSessionId(raw),
+      background: raw.background ?? false,
       metadata: raw.metadata ?? {},
     };
     this.agents.set(raw.id, record);
@@ -1158,7 +1178,7 @@ export class SafeTabsController {
           this.upsertAgent(entry.agent);
         }
         this.snapshotReady = true;
-        this.recomputeSnapshot();
+        this.recomputeSnapshot(true);
         for (const workspaceId of this.workspaceIds) {
           this.ensureWorkspaceWatched(workspaceId);
           this.reconcileWorkspace(workspaceId, "server-sync");
@@ -1175,11 +1195,16 @@ export class SafeTabsController {
         if (known) affected.add(known);
         if (payload.kind === "remove") {
           this.agents.delete(payload.agentId);
+          this.overrides.delete(payload.agentId);
+          this.knownWorkspaceByAgentId.delete(payload.agentId);
+          this.recentlyHiddenAt.delete(payload.agentId);
+          this.clearPostHideGuardTimer(payload.agentId);
+          this.clearPendingRevealTimers(payload.agentId);
         } else {
           this.upsertAgent(payload.agent);
           if (payload.agent.workspaceId) affected.add(payload.agent.workspaceId);
         }
-        this.recomputeSnapshot();
+        this.recomputeSnapshot(true);
         if (!this.snapshotReady) return;
         for (const id of this.workspaceEntries.keys()) {
           if (!affected.has(id) && this.safeLayout(id)?.get().tabs.some((tab) => tabAgentId(tab) === agentId)) {
@@ -1213,4 +1238,11 @@ export function useSafeTabsController(): SafeTabsController {
 export function useHiddenAgentIds(): ReadonlySet<string> {
   const controller = useSafeTabsController();
   return useSyncExternalStore(controller.subscribe, controller.getHiddenIds, controller.getHiddenIds);
+}
+
+export function useOpenAgentTabIds(workspaceId: string): ReadonlySet<string> {
+  const controller = useSafeTabsController();
+  useSyncExternalStore(controller.subscribe, controller.getRevision, controller.getRevision);
+  useEffect(() => controller.noteWorkspaceId(workspaceId), [controller, workspaceId]);
+  return controller.getOpenAgentTabIds(workspaceId);
 }

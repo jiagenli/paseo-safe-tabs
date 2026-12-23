@@ -17,6 +17,9 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useHiddenAgentIds, useSafeTabsController } from "./controller";
 import { messages } from "./i18n";
+import { SubagentBadge } from "./subagent-badge";
+import { useWorkspaceSessions } from "./use-workspace-sessions";
+import { parentSessionId } from "./workspace-sessions";
 import { reportActiveWorkspaceId } from "./web";
 
 interface PendingArchiveTarget {
@@ -167,6 +170,7 @@ function AgentSidebarRow({
         >
           {titleText}
         </Text>
+        {parentSessionId(agent) ? <SubagentBadge theme={view.theme} /> : null}
         {subagents.length > 0 ? (
           <View
             style={{
@@ -219,14 +223,7 @@ function WorkspaceSection({
   const workspace = useWorkspace(reference);
   const [collapsed, setCollapsed] = useState(false);
 
-  const rootAgents = useAgents({
-    hosts: [reference.hostId],
-    where: (item) =>
-      !item.background &&
-      item.workspace.key === reference.key &&
-      (item.parentAgent === null || item.parentAgent.id === ""),
-    orderBy: ["lastActivityAt", "desc"],
-  });
+  const sessions = useWorkspaceSessions(reference.hostId, reference.id, hiddenIds);
 
   const isActiveWorkspace = view.active.workspace?.key === reference.key;
 
@@ -321,7 +318,7 @@ function WorkspaceSection({
       </View>
 
       {!collapsed
-        ? rootAgents.map((agentRef) => (
+        ? sessions.map((agentRef) => (
             <AgentSidebarRow
               key={agentRef.key}
               reference={agentRef}

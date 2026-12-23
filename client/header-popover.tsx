@@ -1,6 +1,5 @@
 import {
   useAgent,
-  useAgents,
   usePaseo,
   useTranslation,
   type AgentRef,
@@ -9,8 +8,11 @@ import {
 import { Icon, ProviderIcon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect } from "react";
 import { Pressable, Text, View } from "react-native";
-import { useHiddenAgentIds, useSafeTabsController } from "./controller";
+import { useHiddenAgentIds, useOpenAgentTabIds, useSafeTabsController } from "./controller";
 import { messages } from "./i18n";
+import { SubagentBadge } from "./subagent-badge";
+import { useWorkspaceSessions } from "./use-workspace-sessions";
+import { parentSessionId } from "./workspace-sessions";
 import { reportActiveWorkspaceId } from "./web";
 
 function PopoverAgentItem({
@@ -86,6 +88,7 @@ function PopoverAgentItem({
         >
           {title}
         </Text>
+        {parentSessionId(agent) ? <SubagentBadge theme={theme} /> : null}
       </Pressable>
 
       {!isHidden ? (
@@ -143,21 +146,15 @@ export function HeaderSessionsPopover({
 }: PluginButtonContentProps) {
   const { t } = useTranslation(messages);
   const hiddenIds = useHiddenAgentIds();
-  const rootAgents = useAgents({
-    hosts: [host.id],
-    where: (item) =>
-      !item.background &&
-      item.workspaceId === workspaceId &&
-      (item.parentAgent === null || item.parentAgent.id === ""),
-    orderBy: ["lastActivityAt", "desc"],
-  });
+  const openAgentIds = useOpenAgentTabIds(workspaceId);
+  const sessions = useWorkspaceSessions(host.id, workspaceId, hiddenIds, openAgentIds);
 
   useEffect(() => {
     reportActiveWorkspaceId(workspaceId);
   }, [workspaceId]);
 
-  const openAgents = rootAgents.filter((ref) => !hiddenIds.has(ref.id));
-  const hiddenAgents = rootAgents.filter((ref) => hiddenIds.has(ref.id));
+  const openAgents = sessions.filter((ref) => !hiddenIds.has(ref.id));
+  const hiddenAgents = sessions.filter((ref) => hiddenIds.has(ref.id));
   const hiddenCount = hiddenAgents.length;
 
   const renderSection = (title: string, references: readonly AgentRef[]) => (
@@ -209,7 +206,7 @@ export function HeaderSessionsPopover({
       </View>
 
       <ScrollView contentContainerStyle={{ gap: 4 }}>
-        {rootAgents.length > 0 ? (
+        {sessions.length > 0 ? (
           <>
             {openAgents.length > 0
               ? renderSection(t("popover.sectionOpen", { count: openAgents.length }), openAgents)

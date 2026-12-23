@@ -7,7 +7,10 @@ import { act, create } from "react-test-renderer";
 import ts from "typescript";
 import { captureLayoutFocusSnapshot, planWorkspaceReconcile, resolveAgentVisibility } from "../client/layout-policy.ts";
 import { PluginWorkspaceUnavailableError } from "@getpaseo/plugin/client";
-import { SafeTabsController } from "../client/controller.ts";
+import * as pluginClient from "@getpaseo/plugin/client";
+import { PluginClientStateProvider } from "@getpaseo/plugin/client/host";
+import { SafeTabsController, SafeTabsControllerContext } from "../client/controller.ts";
+import { parentSessionId } from "../client/workspace-sessions.ts";
 import { installWebTabProtection } from "../client/web.ts";
 import { computeVisibleTabWidths } from "../client/tab-widths.ts";
 
@@ -18,7 +21,13 @@ function loadTestModule(path, modules) {
   });
   const require = createRequire(filename);
   const exports = {};
-  compileFunction(outputText, ["require", "exports"])((name) => modules[name] ?? require(name), exports);
+  compileFunction(outputText, ["require", "exports"])((name) => {
+    if (modules[name]) return modules[name];
+    if (name === "./use-workspace-sessions" || name === "./subagent-badge") {
+      return loadTestModule(`../client/${name.slice(2)}.${name === "./subagent-badge" ? "tsx" : "ts"}`, modules);
+    }
+    return require(name);
+  }, exports);
   return exports;
 }
 
@@ -389,6 +398,14 @@ function createMockClient({ layouts, initialAgents = [] }) {
       agentMap.clear();
       for (const agent of agents) agentMap.set(agent.id, agent);
       subObserver.snapshot({ entries: agents.map((agent) => ({ agent })), subscriptionId: "sub_1" });
+    },
+    upsert(agent) {
+      agentMap.set(agent.id, agent);
+      subObserver.update({ type: "agent_update", payload: { kind: "upsert", agent } });
+    },
+    remove(agentId) {
+      agentMap.delete(agentId);
+      subObserver.update({ type: "agent_update", payload: { kind: "remove", agentId } });
     },
     client: {
       workspaceLayout(wsId) {
@@ -1119,11 +1136,6 @@ const fileTab = { id: "file", paneId: "main", panelId: "paseo/file", params: {} 
 }
 
 {
-  const filename = new URL("../client/blank-panel.tsx", import.meta.url);
-  const source = readFileSync(filename, "utf8");
-  const { outputText } = ts.transpileModule(source, {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
-  });
   const workspaceId = "panel-mount";
   const ref = { id: "hidden", hostId: "host", key: "host:hidden" };
   const agent = { ...ref, workspaceId, parentAgent: null, backgroundWork: { count: 0 } };
@@ -1146,9 +1158,7 @@ const fileTab = { id: "file", paneId: "main", panelId: "paseo/file", params: {} 
     "./web": { reportActiveWorkspaceId() {} },
     "./i18n": { messages: {} },
   };
-  const require = createRequire(filename);
-  const exports = {};
-  compileFunction(outputText, ["require", "exports"])((name) => modules[name] ?? require(name), exports);
+  const exports = loadTestModule("../client/blank-panel.tsx", modules);
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   let root;
   try {
@@ -1656,10 +1666,11 @@ const fileTab = { id: "file", paneId: "main", panelId: "paseo/file", params: {} 
       useAgent: (ref) => agents.find((agent) => agent.id === ref.id),
       useAgents: ({ hosts, where, orderBy }) => {
         assert.deepEqual(hosts, ["host"]);
-        assert.deepEqual(orderBy, ["lastActivityAt", "desc"]);
+        if (orderBy) assert.deepEqual(orderBy, ["lastActivityAt", "desc"]);
         assert.equal(where({ ...agents[0], background: true }), false);
         assert.equal(where({ ...agents[0], workspaceId: "other" }), false);
-        assert.equal(where({ ...agents[0], parentAgent: { id: "parent" } }), false);
+        assert.equal(where({ ...agents[0], parentAgent: { id: "parent" } }), true,
+          "A child with no active parent in this workspace must remain visible");
         return input.filter(where).map((agent) => agent.ref);
       },
       usePaseo: () => ({ agents: { ref: (ref) => ({ archive: async () => {
@@ -1672,7 +1683,11 @@ const fileTab = { id: "file", paneId: "main", panelId: "paseo/file", params: {} 
       useToast: () => ({ show: (value) => calls.toast.push(value), error: (value) => calls.errors.push(value) }),
     },
     "react-native": { Pressable: "Pressable", Text: "Text", View: "View" },
-    "./controller": { useHiddenAgentIds: () => hiddenIds, useSafeTabsController: () => controller },
+    "./controller": {
+      useHiddenAgentIds: () => hiddenIds,
+      useOpenAgentTabIds: () => new Set(),
+      useSafeTabsController: () => controller,
+    },
     "./i18n": { messages },
     "./web": { reportActiveWorkspaceId: (id) => calls.workspace.push(id) },
   });
@@ -1862,6 +1877,415 @@ const fileTab = { id: "file", paneId: "main", panelId: "paseo/file", params: {} 
     delete globalThis.IS_REACT_ACT_ENVIRONMENT;
   }
   console.log("PASS Test 24: Overview cards and sidebar rows distinguish hidden sessions without dimming archive controls");
+}
+
+// Exercise the actual SDK collection/entity hooks and controller subscriptions.
+// Only native widgets, translations and archive effects are replaced.
+async function createSessionSurfaces({ agents, layouts, locale = "en" }) {
+  const { messages } = loadTestModule("../client/i18n.ts", {
+    "@getpaseo/plugin/client": { defineTranslations: (value) => value },
+  });
+  const t = (key, values = {}) => key.split(".")
+    .reduce((value, part) => value[part], messages.resources[locale])
+    .replace(/\{\{(\w+)\}\}/g, (_, name) => String(values[name]));
+  const reference = (id) => ({ id, hostId: "host", key: `host:${id}` });
+  const project = reference("project");
+  const workspaces = ["W1", "W2"].map((id) => ({
+    ...reference(id), ref: reference(id), name: id, project, background: false,
+  }));
+  const records = new Map(agents.map((agent) => [agent.id, agent]));
+  const listeners = new Set();
+  const readSnapshot = () => ({
+    agents: [...records.values()].filter((agent) => !agent.archivedAt).map((agent) => ({
+      ...agent, ref: reference(agent.id), hostId: "host", provider: "codex", title: agent.id,
+      workspace: reference(agent.workspaceId), parentAgent: parentSessionId(agent) ? reference(parentSessionId(agent)) : null,
+      background: agent.background ?? false, status: agent.status ?? "idle", backgroundWork: { count: 0 },
+    })),
+    workspaces, projects: [{ ...project, ref: project, displayName: "Project" }], terminals: [],
+  });
+  let snapshot = readSnapshot();
+  const source = {
+    subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener); },
+    getSnapshot: () => snapshot,
+    getAgent: (ref) => snapshot.agents.find((agent) => agent.id === (typeof ref === "string" ? ref : ref.id)) ?? null,
+    getWorkspace: (ref) => workspaces.find((ws) => ws.id === (typeof ref === "string" ? ref : ref.id)) ?? null,
+    getProject: () => snapshot.projects[0],
+  };
+  const mock = createMockClient({ layouts, initialAgents: agents });
+  const ctrl = new SafeTabsController(mock.client);
+  const archived = [];
+  const modules = {
+    "@getpaseo/plugin/client": {
+      ...pluginClient,
+      useTranslation: () => ({ t }),
+      usePaseo: () => ({ agents: { ref: (ref) => ({ archive: async () => { archived.push(ref.id); } }) } }),
+    },
+    "@getpaseo/plugin/client/ui": {
+      Icon: "Icon", ProviderIcon: "ProviderIcon", ScrollView: "ScrollView",
+      Modal: Object.assign((props) => React.createElement("Modal", props), { Content: "ModalContent" }),
+      useToast: () => ({ show() {}, error() {} }),
+    },
+    "react-native": { Pressable: "Pressable", Text: "Text", View: "View" },
+    "./i18n": { messages },
+    "./web": { reportActiveWorkspaceId() {} },
+  };
+  const components = {
+    header: loadTestModule("../client/header-popover.tsx", modules).HeaderSessionsPopover,
+    panel: loadTestModule("../client/blank-panel.tsx", modules).WorkspaceSessionsPanel,
+    sidebar: loadTestModule("../client/sidebar-view.tsx", modules).SessionsSidebarView,
+  };
+  const colors = Object.fromEntries([
+    "surface0", "surface1", "surface2", "border", "foreground", "foregroundMuted",
+    "statusSuccess", "statusWarning", "statusDanger",
+  ].map((name) => [name, name]));
+  const roots = [];
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  return {
+    ctrl, archived, t, colors,
+    async mount(kind, workspaceId = "W2") {
+      let root;
+      await act(async () => {
+        root = create(React.createElement(PluginClientStateProvider, { source },
+          React.createElement(SafeTabsControllerContext.Provider, { value: ctrl },
+            React.createElement(components[kind], {
+              workspaceId, host: { id: "host" }, theme: { colors }, layout: {}, close() {},
+              active: { workspace: reference(workspaceId), agent: null },
+              navigation: { openAgent() {}, openWorkspace() {} },
+            }))));
+      });
+      roots.push(root);
+      return root;
+    },
+    async upsert(agent) {
+      await act(async () => {
+        records.set(agent.id, agent);
+        mock.upsert(agent);
+        snapshot = readSnapshot();
+        for (const listener of listeners) listener();
+      });
+    },
+    async remove(id) {
+      await act(async () => {
+        records.delete(id);
+        mock.remove(id);
+        snapshot = readSnapshot();
+        for (const listener of listeners) listener();
+      });
+    },
+    workspaceSection(root, id = "W2") {
+      return root.root.findByProps({ accessibilityLabel: t("sidebar.openWorkspaceA11y", { title: id }) }).parent.parent;
+    },
+    ids(root, kind) {
+      const key = { header: "popover.openWindowA11y", panel: "blank.reopenCardA11y", sidebar: "sidebar.openSessionA11y" }[kind];
+      const prefix = t(key, { title: "" });
+      return (root.root ?? root).findAllByType("Pressable")
+        .map((node) => node.props.accessibilityLabel)
+        .filter((label) => label?.startsWith(prefix)).map((label) => label.slice(prefix.length)).sort();
+    },
+    async dispose() {
+      await act(async () => { for (const root of roots) root.unmount(); });
+      ctrl.dispose();
+      assert.equal(listeners.size, 0, "SDK state subscriptions must be released on unmount");
+      delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+    },
+  };
+}
+
+{
+  for (const locale of ["en", "zh-CN"]) {
+    const children = ["open", "hidden1", "hidden2", "hidden3"].map((id, i) => ({
+      id, workspaceId: "W2", labels: { "paseo.parent-agent-id": "parent" },
+      metadata: i ? { "safeTabs.hidden": true, "safeTabs.hiddenAt": i } : {},
+    }));
+    const layout = createMockLayout("W2", [agentTab("open")]);
+    const fixture = await createSessionSurfaces({ locale, layouts: new Map([["W2", layout]]),
+      agents: [{ id: "parent", workspaceId: "W1" }, ...children] });
+    try {
+      const header = await fixture.mount("header");
+      const panel = await fixture.mount("panel");
+      const sidebar = await fixture.mount("sidebar");
+      const ids = children.map((agent) => agent.id).sort();
+      assert.equal(fixture.ctrl.countHiddenInWorkspace("W2"), 3);
+      assert.equal(fixture.ctrl.getAgent("hidden3").parentAgentId, "parent", "Read parent ID from daemon labels");
+      assert.deepEqual(fixture.ids(header, "header"), ids);
+      assert.deepEqual(fixture.ids(panel, "panel"), ids);
+      assert.deepEqual(fixture.ids(fixture.workspaceSection(sidebar), "sidebar"), ids);
+      const texts = () => header.root.findAllByType("Text").map((node) => node.props.children);
+      assert.ok(texts().includes(fixture.t("popover.sectionOpen", { count: 1 })));
+      assert.ok(texts().includes(fixture.t("popover.sectionHidden", { count: 3 })));
+      for (const surface of [header.root, panel.root, fixture.workspaceSection(sidebar)]) {
+        const badges = surface.findAllByType("Text").filter((node) => node.props.children === fixture.t("common.subagent"));
+        assert.equal(badges.length, 4, "Every cross-workspace child carries a translated Sub badge");
+        for (const badge of badges) {
+          assert.equal(badge.props.style.fontSize, 10);
+          assert.equal(badge.props.style.color, fixture.colors.foregroundMuted);
+          assert.equal(badge.parent.props.style.backgroundColor, fixture.colors.surface1);
+          assert.equal(badge.parent.props.style.borderWidth, 1);
+        }
+      }
+      assert.equal(await fixture.ctrl.handleSidebarWorkspaceClick("W2", { wasAlreadyActive: false }), false);
+      await act(async () => {
+        assert.equal(await fixture.ctrl.handleSidebarWorkspaceClick("W2", { wasAlreadyActive: true }), true);
+      });
+      assert.equal(fixture.ctrl.isHidden("hidden3"), false, "Restore the most recently hidden child");
+      assert.equal(layout.get().tabs.find((tab) => tab.id === layout.get().focusedTabId).params.agentId, "hidden3");
+      await act(async () => {
+        await fixture.ctrl.hideAgentWindow({ workspaceId: "W2", agentId: "hidden3" });
+        await fixture.ctrl.hideAgentWindow({ workspaceId: "W2", agentId: "open" });
+      });
+      assert.equal(fixture.ctrl.countHiddenInWorkspace("W2"), 4);
+      assert.ok(texts().includes(fixture.t("popover.sectionHidden", { count: 4 })));
+      assert.ok(!texts().includes(fixture.t("popover.sectionOpen", { count: 1 })));
+      assert.deepEqual(fixture.ids(panel, "panel"), ids, "An all-hidden workspace must retain its overview cards");
+      assert.deepEqual(fixture.ids(fixture.workspaceSection(sidebar), "sidebar"), ids);
+    } finally { await fixture.dispose(); }
+  }
+  console.log("PASS Test 25: Cross-workspace children stay visible, tagged and recoverable, including all-hidden workspaces");
+}
+
+{
+  const agents = [
+    { id: "parent", workspaceId: "W1" },
+    ...["quiet", "opened", "hidden"].map((id) => ({ id, workspaceId: "W1", parentAgentId: "parent",
+      metadata: id === "hidden" ? { "safeTabs.hidden": true, "safeTabs.hiddenAt": 10 } : {} })),
+    { id: "background-hidden", workspaceId: "W1", background: true,
+      metadata: { "safeTabs.hidden": true, "safeTabs.hiddenAt": 100 } },
+    { id: "background-open", workspaceId: "W1", background: true },
+  ];
+  const layout = createMockLayout("W1", [agentTab("parent"), agentTab("opened"), agentTab("background-open")]);
+  const fixture = await createSessionSurfaces({ agents, layouts: new Map([["W1", layout]]) });
+  try {
+    const header = await fixture.mount("header", "W1");
+    const panel = await fixture.mount("panel", "W1");
+    const sidebar = await fixture.mount("sidebar", "W1");
+    const headerIds = () => fixture.ids(header, "header");
+    const sidebarIds = () => fixture.ids(fixture.workspaceSection(sidebar, "W1"), "sidebar");
+    assert.deepEqual(headerIds(), ["hidden", "opened", "parent"]);
+    const headings = header.root.findAllByType("Text").map((node) => node.props.children);
+    assert.ok(headings.includes(fixture.t("popover.sectionOpen", { count: 2 })));
+    assert.ok(headings.includes(fixture.t("popover.sectionHidden", { count: 1 })));
+    assert.deepEqual(fixture.ids(panel, "panel"), ["hidden", "parent"]);
+    assert.deepEqual(sidebarIds(), ["hidden", "parent"]);
+    assert.equal(fixture.ctrl.getAgent("background-hidden").background, true);
+    assert.equal(fixture.ctrl.countHiddenInWorkspace("W1"), 1);
+    await act(async () => {
+      layout.open({ panelId: "paseo/agent", params: { agentId: "quiet" } }, { intent: "background" });
+    });
+    assert.deepEqual(headerIds(), ["hidden", "opened", "parent", "quiet"], "Layout subscriptions add a newly opened same-workspace child");
+    assert.deepEqual(sidebarIds(), ["hidden", "parent"], "The sidebar does not opt into open nested tabs");
+    await act(async () => {
+      layout.close(layout.get().tabs.find((tab) => tab.params.agentId === "quiet").id);
+    });
+    assert.deepEqual(headerIds(), ["hidden", "opened", "parent"], "Closing a tab removes an ordinary child without a manual refresh");
+    await act(async () => {
+      header.root.findByProps({ accessibilityLabel: fixture.t("popover.hideWindowA11y", { title: "opened" }) }).props.onPress();
+    });
+    assert.equal(fixture.ctrl.countHiddenInWorkspace("W1"), 2);
+    assert.deepEqual(fixture.ids(panel, "panel"), ["hidden", "opened", "parent"]);
+    assert.deepEqual(sidebarIds(), ["hidden", "opened", "parent"]);
+    await act(async () => {
+      const restored = await fixture.ctrl.reopenLastHidden("W1");
+      assert.equal(restored.id, "opened", "Reopen also excludes background sessions");
+    });
+    assert.equal(fixture.ctrl.countHiddenInWorkspace("W1"), 1);
+    assert.deepEqual(sidebarIds(), ["hidden", "parent"]);
+    await act(async () => {
+      assert.equal(await fixture.ctrl.handleSidebarWorkspaceClick("W1", { wasAlreadyActive: true }), true);
+    });
+    assert.equal(fixture.ctrl.isHidden("hidden"), false);
+    assert.equal(fixture.ctrl.countHiddenInWorkspace("W1"), 0, "Hidden background agents are never counted or restored");
+  } finally { await fixture.dispose(); }
+  console.log("PASS Test 26: Nested tabs follow layout changes; hidden children are listed everywhere and background agents are excluded");
+}
+
+{
+  const parent = { id: "parent", workspaceId: "W1" };
+  const fixture = await createSessionSurfaces({ layouts: new Map([["W1", createMockLayout("W1", [])]]), agents: [
+    parent,
+    { id: "child", workspaceId: "W1", parentAgentId: "parent" },
+    { id: "orphan", workspaceId: "W1", parentAgentId: "missing" },
+    { id: "archived-child", workspaceId: "W1", parentAgentId: "missing", archivedAt: "2026-12-22" },
+  ] });
+  try {
+    const header = await fixture.mount("header", "W1");
+    const panel = await fixture.mount("panel", "W1");
+    const sidebar = await fixture.mount("sidebar", "W1");
+    const assertIds = (ids) => {
+      assert.deepEqual(fixture.ids(header, "header"), ids);
+      assert.deepEqual(fixture.ids(panel, "panel"), ids);
+      assert.deepEqual(fixture.ids(fixture.workspaceSection(sidebar, "W1"), "sidebar"), ids);
+    };
+    assertIds(["orphan", "parent"]);
+    await fixture.upsert({ ...parent, archivedAt: "2026-12-22" });
+    assertIds(["child", "orphan"]);
+    await fixture.upsert(parent);
+    assertIds(["orphan", "parent"]);
+    await fixture.upsert({ ...parent, workspaceId: "W2" });
+    assertIds(["child", "orphan"]);
+    await fixture.upsert({ ...parent, background: true });
+    assertIds(["child", "orphan"]);
+    await fixture.remove("parent");
+    assertIds(["child", "orphan"]);
+  } finally { await fixture.dispose(); }
+  console.log("PASS Test 27: Parent archive, migration, background status and removal promote orphaned children in all surfaces");
+}
+
+{
+  const fixture = await createSessionSurfaces({ layouts: new Map(), agents: [
+    { id: "parent", workspaceId: "W1" },
+    ...["busy-child", "owner-child", "idle-child"].map((id) => ({
+      id, workspaceId: "W2", parentAgentId: "parent", status: id === "busy-child" ? "running" : "idle",
+    })),
+    { id: "grandchild", workspaceId: "W2", parentAgentId: "owner-child", status: "running" },
+  ] });
+  try {
+    const sidebar = await fixture.mount("sidebar");
+    const press = async (key, title) => {
+      await act(async () => { await sidebar.root.findByProps({ accessibilityLabel: fixture.t(key, { title }) }).props.onPress(); });
+    };
+    await press("sidebar.archiveSessionA11y", "busy-child");
+    assert.equal(sidebar.root.findByType("Modal").props.open, true);
+    assert.ok(sidebar.root.findAllByType("Text").some((node) => node.props.children?.includes?.(fixture.t("sidebar.confirmSessionRunning"))));
+    assert.deepEqual(fixture.archived, []);
+    await press("common.cancel");
+    await press("sidebar.archiveSessionA11y", "owner-child");
+    assert.equal(sidebar.root.findByType("Modal").props.open, true);
+    assert.ok(sidebar.root.findAllByType("Text").some((node) => node.props.children?.includes?.(
+      fixture.t("sidebar.confirmSessionSubagents", { total: 1, running: 1 }))));
+    assert.deepEqual(fixture.archived, [], "A child that owns subagents still requires confirmation");
+    await press("sidebar.confirmArchiveButton");
+    assert.deepEqual(fixture.archived, ["owner-child"]);
+    assert.equal(sidebar.root.findByType("Modal").props.open, false);
+    await press("sidebar.archiveSessionA11y", "idle-child");
+    assert.deepEqual(fixture.archived, ["owner-child", "idle-child"]);
+  } finally { await fixture.dispose(); }
+  console.log("PASS Test 28: Cross-workspace child archive retains running and descendant confirmation guards");
+}
+
+{
+  const child = { id: "hidden", workspaceId: "W1", parentAgentId: "remote-parent",
+    metadata: { "safeTabs.hidden": true, "safeTabs.hiddenAt": 1 } };
+  const mock = createMockClient({ layouts: new Map(), initialAgents: [child] });
+  const originalList = mock.client.paseo.agents.list;
+  let deliverAgents;
+  mock.client.paseo.agents.list = () => new Promise((resolve) => {
+    deliverAgents = async () => resolve(await originalList());
+  });
+  const labels = new Map();
+  const updates = [];
+  Object.assign(mock.client, {
+    paseo: { ...mock.client.paseo, workspaces: { list: async () => ({ entries: [{ id: "W1" }, { id: "W2" }] }) } },
+    addHeaderButton({ workspaceId, button }) {
+      labels.set(workspaceId, button.label);
+      return { update(patch) { labels.set(workspaceId, patch.label); updates.push(workspaceId); }, remove() {} };
+    },
+    addSidebarView: () => () => {}, addWorkspacePanel: () => () => {},
+    addCommandCenterItem: () => () => {}, addSlashCommand: () => () => {},
+  });
+  let controller;
+  const { default: contribute } = loadTestModule("../index.client.tsx", {
+    "./client/controller": {
+      SafeTabsController: class extends SafeTabsController { constructor(client) { super(client); controller = this; } },
+      SafeTabsControllerContext,
+    },
+    "./client/blank-panel": { WorkspaceSessionsPanel: () => null },
+    "./client/header-popover": { HeaderSessionsPopover: () => null },
+    "./client/sidebar-view": { SessionsSidebarView: () => null },
+    "./client/web": { installWebTabProtection: () => () => {}, showWebToast() {} },
+  });
+  const cleanup = contribute(mock.client);
+  try {
+    await Promise.resolve();
+    assert.equal(labels.get("W1"), undefined, "Header registration may arrive before agents");
+    await deliverAgents();
+    await Promise.resolve();
+    assert.equal(labels.get("W1"), "1", "The delayed cold-start snapshot refreshes an already registered header");
+    mock.upsert(child);
+    assert.equal(labels.get("W1"), "1", "Late agent records update actual header labels");
+    const hiddenIds = controller.getHiddenIds();
+    mock.upsert({ ...child, workspaceId: "W2" });
+    assert.equal(controller.getHiddenIds(), hiddenIds, "Membership changes without changing the hidden snapshot");
+    assert.equal(labels.get("W1"), undefined);
+    assert.equal(labels.get("W2"), "1");
+    mock.upsert({ ...child, workspaceId: "W2", background: true });
+    assert.equal(controller.getHiddenIds(), hiddenIds);
+    assert.equal(labels.get("W2"), undefined, "Background changes also refresh labels");
+    mock.upsert(child);
+    assert.equal(labels.get("W1"), "1");
+    mock.upsert({ id: "remote-parent", workspaceId: "W1" });
+    const beforeParentChange = updates.length;
+    mock.upsert({ id: "remote-parent", workspaceId: "W2", archivedAt: "2026-12-22" });
+    assert.equal(controller.getHiddenIds(), hiddenIds);
+    assert.ok(updates.length > beforeParentChange, "Parent record changes notify label subscribers too");
+    assert.equal(labels.get("W1"), "1");
+    mock.upsert({ ...child, archivedAt: "2026-12-22" });
+    assert.equal(labels.get("W1"), undefined);
+    mock.upsert(child);
+    assert.equal(labels.get("W1"), "1");
+    mock.remove(child.id);
+    assert.equal(labels.get("W1"), undefined);
+    mock.snapshot([child]);
+    assert.equal(labels.get("W1"), "1");
+    const beforeReconnect = updates.length;
+    mock.snapshot([{ ...child, background: true }]);
+    assert.ok(updates.length > beforeReconnect, "Reconnect snapshots notify even if hidden IDs are unchanged");
+    assert.equal(labels.get("W1"), undefined);
+  } finally { cleanup(); }
+  console.log("PASS Test 29: Header labels refresh for delayed records, workspace/background changes, parent changes, archive/remove and reconnect");
+}
+
+{
+  const listeners = new Set();
+  const mobileTab = { ...agentTab("mobile-child"), paneId: null };
+  let state = {
+    panes: [{ id: "main", kind: "main", tabIds: ["parent", "pane-child", "duplicate", "foreign-child", "file"], activeTabId: "parent" }],
+    tabs: [agentTab("parent"), agentTab("pane-child"), { ...agentTab("pane-child"), id: "duplicate" },
+      mobileTab, { ...agentTab("explorer-child"), paneId: "explorer" }, agentTab("foreign-child"),
+      { ...agentTab("file-child"), id: "file", panelId: "paseo/file" }],
+    focusedTabId: mobileTab.id, focusedPaneId: "main", explorer: { visible: false },
+  };
+  const layout = { workspaceId: "W1", get: () => state,
+    subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener); } };
+  const fixture = await createSessionSurfaces({ layouts: new Map([["W1", layout]]), agents: [
+    { id: "parent", workspaceId: "W1" },
+    ...["mobile-child", "pane-child", "explorer-child", "file-child"].map((id) => ({ id, workspaceId: "W1", parentAgentId: "parent" })),
+    { id: "foreign-child", workspaceId: "W2", parentAgentId: "parent" },
+  ] });
+  try {
+    const header = await fixture.mount("header", "W1");
+    assert.deepEqual(fixture.ids(header, "header"), ["mobile-child", "pane-child", "parent"],
+      "Visible pane and phone overlay tabs are included; hidden Explorer, foreign workspace and non-agent panels are excluded");
+    await act(async () => {
+      state = { ...state, focusedTabId: "parent" };
+      for (const listener of listeners) listener({ type: "changed" });
+    });
+    assert.deepEqual(fixture.ids(header, "header"), ["pane-child", "parent"]);
+  } finally { await fixture.dispose(); }
+  assert.equal(listeners.size, 0, "Controller releases layout subscriptions on dispose");
+  console.log("PASS Test 30: Popover includes visible pane and phone tabs while preserving pane, workspace and panel boundaries");
+}
+
+{
+  const child = { id: "removed-child", workspaceId: "W2", parentAgentId: "remote-parent" };
+  const mock = createMockClient({ layouts: new Map(), initialAgents: [child] });
+  let finishMetadata;
+  mock.client.paseo.agents.ref = () => ({ setMetadata: () => new Promise((resolve) => { finishMetadata = resolve; }) });
+  const ctrl = new SafeTabsController(mock.client);
+  let pendingHide;
+  try {
+    await Promise.resolve();
+    pendingHide = ctrl.hideAgentWindow({ workspaceId: "W2", agentId: child.id });
+    assert.equal(ctrl.countHiddenInWorkspace("W2"), 1);
+    mock.remove(child.id);
+    assert.equal(ctrl.isHidden(child.id), false, "Removal must discard an optimistic hide whose metadata request is still in flight");
+    assert.equal(ctrl.countHiddenInWorkspace("W2"), 0, "The missing-record fallback must not resurrect a removed child");
+    assert.equal(await ctrl.handleSidebarWorkspaceClick("W2", { wasAlreadyActive: true }), false);
+  } finally {
+    finishMetadata?.();
+    await pendingHide;
+    ctrl.dispose();
+  }
+  console.log("PASS Test 31: Removing a hidden child during metadata persistence clears optimistic state and restore fallbacks");
 }
 
 console.log("\nALL REGRESSION TESTS PASSED!");

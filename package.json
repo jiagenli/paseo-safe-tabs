@@ -1,7 +1,7 @@
 {
   "name": "paseo-safe-tabs",
   "private": true,
-  "version": "1.0.9",
+  "version": "1.0.10",
   "description": "Close chat tabs without archiving parent sessions or breaking subagent orchestration.",
   "license": "MIT",
   "files": [

@@ -11,6 +11,9 @@ import { useEffect } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useHiddenAgentIds, useSafeTabsController } from "./controller";
 import { messages } from "./i18n";
+import { SubagentBadge } from "./subagent-badge";
+import { useWorkspaceSessions } from "./use-workspace-sessions";
+import { parentSessionId } from "./workspace-sessions";
 import { reportActiveWorkspaceId } from "./web";
 
 function SessionCard({
@@ -90,6 +93,7 @@ function SessionCard({
           {isHidden ? t("blank.hiddenMeta") : ""}
         </Text>
       </View>
+      {parentSessionId(agent) ? <SubagentBadge theme={theme} /> : null}
       <Icon name="AppWindow" size={15} color={theme.colors.foregroundMuted} />
     </Pressable>
   );
@@ -105,14 +109,7 @@ export function WorkspaceSessionsPanel({
   const controller = useSafeTabsController();
   const workspace = useWorkspace(workspaceId);
   const hiddenIds = useHiddenAgentIds();
-  const rootAgents = useAgents({
-    hosts: [host.id],
-    where: (item) =>
-      !item.background &&
-      item.workspaceId === workspaceId &&
-      (item.parentAgent === null || item.parentAgent.id === ""),
-    orderBy: ["lastActivityAt", "desc"],
-  });
+  const sessions = useWorkspaceSessions(host.id, workspaceId, hiddenIds);
 
   useEffect(() => {
     reportActiveWorkspaceId(workspaceId);
@@ -152,9 +149,9 @@ export function WorkspaceSessionsPanel({
           </Text>
         </View>
 
-        {rootAgents.length > 0 ? (
+        {sessions.length > 0 ? (
           <View style={{ gap: 8 }}>
-            {rootAgents.map((ref) => (
+            {sessions.map((ref) => (
               <SessionCard
                 key={ref.key}
                 reference={ref}
