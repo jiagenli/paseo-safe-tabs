@@ -147,6 +147,7 @@ export function planWorkspaceReconcile(input: {
   readonly isTabPendingClose: (tabId: string) => boolean;
   readonly isPlaceholderBlank: (tabId: string) => boolean;
   readonly explicitlyRevealedAgentIds?: ReadonlySet<string>;
+  readonly isExternalWorkspaceNavigation?: boolean;
 }): WorkspaceReconcilePlan {
   if (!input.snapshotReady || input.layoutState.tabs.length === 0) {
     return {
@@ -200,6 +201,7 @@ export function planWorkspaceReconcile(input: {
     }
 
     const canReveal =
+      !input.isExternalWorkspaceNavigation &&
       input.trigger === "layout-change" &&
       input.syncState.kind === "synced" &&
       didFocusTransitionCleanlyOntoHiddenAgent({

@@ -1,6 +1,23 @@
 const MIN_TAB_WIDTH = 64;
 const MAX_TAB_WIDTH = 160;
 
+/** Paseo 0.23.2 caps the outer flex item and falls back to scrolling below 64px. */
+export function computeVisibleFlexSlotMaxWidth(
+  visibleCount: number,
+  availableWidth: number,
+): { maxWidth: number; requiresHorizontalScroll: boolean } {
+  if (!Number.isFinite(visibleCount) || visibleCount <= 0) {
+    return { maxWidth: MAX_TAB_WIDTH, requiresHorizontalScroll: false };
+  }
+  const available = Number.isFinite(availableWidth) ? Math.max(0, availableWidth) : 0;
+  const perTab = Math.floor(available / visibleCount);
+  const requiresHorizontalScroll = perTab < MIN_TAB_WIDTH;
+  return {
+    maxWidth: requiresHorizontalScroll ? MAX_TAB_WIDTH : Math.min(MAX_TAB_WIDTH, perTab),
+    requiresHorizontalScroll,
+  };
+}
+
 /** availableWidth excludes row padding, tab margins and the inline new-tab button. */
 export function computeVisibleTabWidths(
   labelWidths: readonly number[],

@@ -12,7 +12,7 @@ import { PluginClientStateProvider } from "@getpaseo/plugin/client/host";
 import { SafeTabsController, SafeTabsControllerContext } from "../client/controller.ts";
 import { parentSessionId } from "../client/workspace-sessions.ts";
 import { installWebTabProtection } from "../client/web.ts";
-import { computeVisibleTabWidths } from "../client/tab-widths.ts";
+import { computeVisibleFlexSlotMaxWidth, computeVisibleTabWidths } from "../client/tab-widths.ts";
 
 function loadTestModule(path, modules) {
   const filename = new URL(path, import.meta.url);
@@ -156,14 +156,65 @@ function createMockDom(initialPathname) {
   return { win, doc, head, dispatchCapture, docCaptureListeners, windowCaptureListeners };
 }
 
-// Native row fixture: measurement layer + flex rail + ScrollView content, with
-// SortableInlineList wrappers, tab-slot margins and a sibling hover-close overlay.
+// Evaluate the emitted hiding selectors against the fixture tree. Reject syntax
+// outside this subset rather than treating unsupported selectors as a match.
+function matchesHideSelector(el, selector) {
+  const parts = selector.trim().split(/\s+>\s+/);
+  const compound = parts.pop();
+  if (parts.length && (!el.parentElement || !matchesHideSelector(el.parentElement, parts.join(" > ")))) return false;
+  let rest = compound;
+  if (rest.startsWith("div")) {
+    if (el.tagName !== "DIV") return false;
+    rest = rest.slice(3);
+  } else if (rest.startsWith("*")) rest = rest.slice(1);
+  while (rest) {
+    const attr = /^\[([^\]^=]+)(\^?=)?(?:"((?:\\.|[^"])*)")?\]/.exec(rest);
+    if (attr) {
+      const [, name, op, escaped] = attr;
+      const value = escaped?.replace(/\\(.)/g, "$1");
+      const actual = el.getAttribute(name);
+      if (!(op === "^=" ? actual?.startsWith(value) : op === "=" ? actual === value : actual !== null)) return false;
+      rest = rest.slice(attr[0].length);
+      continue;
+    }
+    if (rest.startsWith(":only-child")) {
+      if (el.parentElement?.children.length !== 1) return false;
+      rest = rest.slice(":only-child".length);
+      continue;
+    }
+    const pseudo = /^:(not|has)\(/.exec(rest);
+    assert.ok(pseudo, `Unsupported hiding selector: ${rest}`);
+    let depth = 1;
+    let end = pseudo[0].length;
+    for (; end < rest.length && depth; end++) {
+      if (rest[end] === "(") depth++;
+      if (rest[end] === ")") depth--;
+    }
+    assert.equal(depth, 0, "Functional pseudo-class must be balanced");
+    const nested = rest.slice(pseudo[0].length, end - 1);
+    const hasMatch = (node) => node.children.some((child) => matchesHideSelector(child, nested) || hasMatch(child));
+    if (pseudo[1] === "not" ? matchesHideSelector(el, nested) : !hasMatch(el)) return false;
+    rest = rest.slice(end);
+  }
+  return true;
+}
+
+function hidingMatches(dom, root, { includeFallback = true } = {}) {
+  const selectors = dom.head.children.flatMap((style) =>
+    [...style.textContent.matchAll(/([^{}]+)\{\s*display: none !important;\s*\}/g)]
+      .flatMap(([, group]) => group.trim().split(/,\s*/)))
+    .filter((selector) => includeFallback || !selector.startsWith("[data-paseo-safe-tabs-style-"));
+  const visit = (node) => [node, ...node.children.flatMap(visit)];
+  return visit(root).filter((node) => selectors.some((selector) => matchesHideSelector(node, selector)));
+}
+
+// Old ScrollView and new SortableList rows share measurement and tab fixtures.
 function createTabWidthDom() {
   const dom = createMockDom("/h/local/workspace/widths");
   const mutationObservers = [];
   const resizeObservers = [];
   const frames = new Map();
-  const stats = { layoutReads: 0 };
+  const stats = { layoutReads: 0, mutationCallbacks: 0 };
   let nextFrame = 1;
   const mutations = [];
   const descendants = (el) => (el.children ?? []).flatMap((child) => [child, ...descendants(child)]);
@@ -228,23 +279,28 @@ function createTabWidthDom() {
     const style = dom.head.children.find((el) => el.id.startsWith("paseo-safe-tabs-style-"));
     return el.getAttribute(`data-${style.id}-${kind}`);
   };
-  function row({ labels = [300, 40], hiddenCount = 11, fallback = false, railWidth = 964, blank = false } = {}) {
+  function row({ labels = [300, 40], hiddenCount = 11, fallback = false, railWidth = 964, blank = false,
+    layout = "legacy", auxiliary = true, inlineAdd = !fallback, slotMaxWidth = "160px" } = {}) {
     const nativeRow = element({ "data-testid": "workspace-tabs-row" });
     const measurements = element({}, { position: "absolute", opacity: "0", pointerEvents: "none" });
     const rail = element({}, { flex: "1" }, railWidth);
     const scroll = element({ "data-testid": "workspace-tabs-scroll" }, { overflowX: fallback ? "auto" : "hidden" }, 180);
-    const content = element({}, { paddingLeft: "4px", paddingRight: "4px" });
+    const tabsContent = layout === "flex" ? null : element({}, { paddingLeft: "4px", paddingRight: "4px" });
+    const content = layout === "flex" ? scroll : layout === "overflow" ? element() : tabsContent;
     nativeRow.appendChild(measurements);
     nativeRow.appendChild(rail);
     rail.appendChild(scroll);
-    scroll.appendChild(content);
+    if (tabsContent) scroll.appendChild(tabsContent);
+    if (layout === "overflow") tabsContent.appendChild(content);
     const tabs = [];
     const addTab = (id, labelWidth, selected = false, isHidden = false) => {
       const wrapper = element({}, { transform: "translate3d(0,0,0)" });
-      const slot = element({}, { marginLeft: "2px", marginRight: "2px" });
+      const slot = element({}, layout === "legacy" ? { marginLeft: "2px", marginRight: "2px" } : {});
+      if (layout !== "legacy") Object.assign(wrapper.computed,
+        { minWidth: "64px", maxWidth: slotMaxWidth, flexShrink: fallback ? "0" : "1", marginLeft: "2px", marginRight: "2px" });
       const hover = element({}, { position: "relative" });
       const tab = element({ "data-testid": id, "aria-selected": String(selected), "aria-label": `title-${id}` });
-      tab.style = { minWidth: "68px", width: "68px", maxWidth: "68px" };
+      tab.style = layout === "legacy" ? { minWidth: "68px", width: "68px", maxWidth: "68px" } : {};
       const handle = element({ "data-status-bucket": "none" });
       const icon = element();
       const label = element({ dir: "auto" }, { fontSize: "14px" }, Math.min(labelWidth, 30));
@@ -274,15 +330,21 @@ function createTabWidthDom() {
     labels.forEach((width, i) => addTab(`workspace-tab-agent_visible${i}`, width, i === 0));
     for (let i = 0; i < hiddenCount; i++) addTab(`workspace-tab-agent_hidden${i}`, 300, false, true);
     if (blank) addTab("workspace-tab-plugin_workspace_15_paseo-safe-tabs_5_blank", 60);
-    if (!fallback) {
-      const addSlot = element({}, {}, 36);
-      addSlot.appendChild(element({ "data-testid": "workspace-new-tab-button" }, {}, 28));
+    const addSlot = element({}, {}, 36);
+    addSlot.appendChild(element({ "data-testid": "workspace-new-tab-button" }, {}, 28));
+    if (inlineAdd) {
       content.appendChild(addSlot);
+    } else {
+      nativeRow.appendChild(addSlot);
+    }
+    if (layout !== "legacy" && auxiliary) {
+      content.appendChild(element({ "data-testid": "sortable-insertion-indicator" }, { position: "absolute" }));
+      content.appendChild(element({ "aria-live": "polite" }, { position: "absolute", width: "1px" }));
     }
     nativeRow.parentElement = dom.doc.body;
     dom.doc.body.children.push(nativeRow);
     mutations.push({ type: "childList", target: dom.doc.body, addedNodes: [nativeRow] });
-    return { nativeRow, measurements, rail, scroll, content, tabs, addTab };
+    return { nativeRow, measurements, rail, scroll, tabsContent, content, tabs, addTab, addSlot };
   }
   const flushMutations = () => {
     let passes = 0;
@@ -292,7 +354,7 @@ function createTabWidthDom() {
       for (const observer of mutationObservers) {
         const relevant = records.filter((record) => observer.connected &&
           (record.type !== "attributes" || observer.options.attributeFilter.includes(record.attributeName)));
-        if (relevant.length) observer.callback(relevant);
+        if (relevant.length) { stats.mutationCallbacks++; observer.callback(relevant); }
       }
     }
     return passes;
@@ -1300,7 +1362,8 @@ const fileTab = { id: "file", paneId: "main", panelId: "paseo/file", params: {} 
   bulkSelectionMode = false;
 
   await pressRow();
-  assert.equal(ctrl.isHidden("closed"), false, "Clicking the already active workspace row restores its hidden session");
+  assert.equal(ctrl.isHidden("closed"), true, "An active workspace with a visible tab must not restore hidden sessions");
+  assert.equal(layout.get().focusedTabId, "visible", "Clicking the current workspace preserves its visible tab focus");
 
   cleanup();
   ctrl.dispose();
@@ -2025,7 +2088,9 @@ async function createSessionSurfaces({ agents, layouts, locale = "en" }) {
       }
       assert.equal(await fixture.ctrl.handleSidebarWorkspaceClick("W2", { wasAlreadyActive: false }), false);
       await act(async () => {
-        assert.equal(await fixture.ctrl.handleSidebarWorkspaceClick("W2", { wasAlreadyActive: true }), true);
+        assert.equal(await fixture.ctrl.handleSidebarWorkspaceClick("W2", { wasAlreadyActive: true }), false);
+        const restored = await fixture.ctrl.reopenLastHidden("W2");
+        assert.equal(restored.id, "hidden3", "Explicit reopen still chooses the most recently hidden child");
       });
       assert.equal(fixture.ctrl.isHidden("hidden3"), false, "Restore the most recently hidden child");
       assert.equal(layout.get().tabs.find((tab) => tab.id === layout.get().focusedTabId).params.agentId, "hidden3");
@@ -2090,7 +2155,8 @@ async function createSessionSurfaces({ agents, layouts, locale = "en" }) {
     assert.equal(fixture.ctrl.countHiddenInWorkspace("W1"), 1);
     assert.deepEqual(sidebarIds(), ["hidden", "parent"]);
     await act(async () => {
-      assert.equal(await fixture.ctrl.handleSidebarWorkspaceClick("W1", { wasAlreadyActive: true }), true);
+      assert.equal(await fixture.ctrl.handleSidebarWorkspaceClick("W1", { wasAlreadyActive: true }), false);
+      sidebar.root.findByProps({ accessibilityLabel: fixture.t("sidebar.openSessionA11y", { title: "hidden" }) }).props.onPress();
     });
     assert.equal(fixture.ctrl.isHidden("hidden"), false);
     assert.equal(fixture.ctrl.countHiddenInWorkspace("W1"), 0, "Hidden background agents are never counted or restored");
@@ -2286,6 +2352,503 @@ async function createSessionSurfaces({ agents, layouts, locale = "en" }) {
     ctrl.dispose();
   }
   console.log("PASS Test 31: Removing a hidden child during metadata persistence clears optimistic state and restore fallbacks");
+}
+
+{
+  const dom = createTabWidthDom();
+  const row = dom.row({ layout: "flex", hiddenCount: 2, blank: true, railWidth: 80 });
+  dom.hiddenIds.add("visible0");
+  const cleanup = dom.start();
+  const hidden = row.tabs.slice(2).map(({ wrapper }) => wrapper);
+  assert.deepEqual(hidingMatches(dom, row.nativeRow, { includeFallback: false }), hidden,
+    "One-layer CSS hides Animated.View items, keeping DraggableHost, selected tab, footer and liveRegion unmatched");
+  assert.equal(row.content, row.scroll);
+  assert.ok(row.tabs.every(({ tab }) => dom.marker(tab) === null), "Native flex tabs get no width attributes even on a narrow rail");
+  assert.equal(dom.marker(row.scroll, "scroll"), "true", "Two visible slots cannot fit on an 80px rail");
+  assert.deepEqual(dom.resizeObservers[0].targets, new Set([row.rail]), "Flex only needs the viewport");
+  const protectedItem = row.tabs[2];
+  protectedItem.hover.appendChild(dom.element({ "data-testid": "workspace-new-tab-button" }));
+  dom.flushMutations();
+  assert.deepEqual(hidingMatches(dom, row.nativeRow), hidden.slice(1), "Any slot containing + is protected");
+  row.tabs[3].tab.setAttribute("aria-selected", "true");
+  row.tabs.at(-1).tab.setAttribute("aria-selected", "true");
+  dom.flushMutations();
+  assert.deepEqual(hidingMatches(dom, row.nativeRow), [row.tabs.at(-1).wrapper],
+    "Selecting a hidden agent reveals it; selected blank stays hidden");
+  cleanup();
+  console.log("PASS Test 32: One-layer flex hides outer slots, protects selection and +, and scrolls without sizing inner tabs");
+}
+
+{
+  const dom = createTabWidthDom();
+  const row = dom.row({ layout: "overflow", fallback: true, hiddenCount: 3, blank: true, railWidth: 80 });
+  const foreign = row.addTab("workspace-tab-agent_foreign", 40);
+  const cleanup = dom.start();
+  assert.equal(row.scroll.children[0], row.tabsContent);
+  assert.deepEqual(row.tabsContent.children, [row.content]);
+  assert.deepEqual(hidingMatches(dom, row.nativeRow, { includeFallback: false }), row.tabs.slice(2, -1).map(({ wrapper }) => wrapper),
+    "Three-layer CSS matches only hidden items, never tabsContent, SortableList or a visible/foreign tab");
+  assert.equal(dom.marker(foreign.tab), null);
+  assert.ok(row.tabs.every(({ tab }) => dom.marker(tab) === null));
+  assert.equal(dom.marker(row.scroll, "scroll"), "true");
+  assert.equal(row.scroll.computed.overflowX, "auto");
+  cleanup();
+  console.log("PASS Test 33: Three-layer overflow hides only owned item slots, preserving the list, visible tabs and external +");
+}
+
+{
+  const dom = createTabWidthDom();
+  const row = dom.row({ hiddenCount: 2, blank: true });
+  const onlyHiddenAndAdd = dom.row({ labels: [], hiddenCount: 1 });
+  const cleanup = dom.start();
+  assert.deepEqual(hidingMatches(dom, row.nativeRow, { includeFallback: false }), row.tabs.slice(2).map(({ wrapper }) => wrapper));
+  assert.equal(onlyHiddenAndAdd.content.children.length, 2, "A legacy hidden tab and inline + are siblings");
+  assert.deepEqual(hidingMatches(dom, onlyHiddenAndAdd.nativeRow, { includeFallback: false }), [onlyHiddenAndAdd.tabs[0].wrapper]);
+  assert.equal(dom.marker(row.tabs[0].tab), "160");
+  assert.equal(dom.marker(row.tabs[1].tab), "78");
+  assert.deepEqual(row.tabs[0].tab.style, { minWidth: "68px", width: "68px", maxWidth: "68px" });
+  cleanup();
+  console.log("PASS Test 34: Legacy two-layer CSS and fixed-width restoration remain intact, including one hidden tab beside +");
+}
+
+{
+  for (const layout of ["legacy", "flex", "overflow"]) {
+    for (const blank of [false, true]) {
+      const dom = createTabWidthDom();
+      const row = dom.row({ layout, labels: [], hiddenCount: blank ? 0 : 1, blank,
+        auxiliary: false, inlineAdd: false, railWidth: 0 });
+      const item = row.tabs[0];
+      if (layout !== "legacy") item.wrapper.computed.transform = "none";
+      const cleanup = dom.start();
+      const attr = `data-${dom.head.children[0].id}-hidden-slot`;
+      assert.deepEqual(hidingMatches(dom, row.nativeRow, { includeFallback: false }), [], "Guarded structural CSS skips lone slots");
+      assert.deepEqual(hidingMatches(dom, row.nativeRow), [item.wrapper], `${layout}: singleton fallback hides the real outer item`);
+      assert.equal(item.wrapper.getAttribute(attr), "true");
+      assert.equal(row.content.getAttribute(attr), null, "List containers are never marked");
+      assert.ok(dom.mutationObservers.every((observer) => !observer.options.attributeFilter.includes(attr)));
+      const callbacks = dom.stats.mutationCallbacks;
+      assert.ok(dom.flushMutations() <= 1);
+      assert.equal(dom.stats.mutationCallbacks, callbacks, "Own singleton markers cannot cause observer feedback");
+      item.tab.setAttribute("aria-selected", "true");
+      // Check the CSS selection guard even before the observer clears a stale marker.
+      assert.deepEqual(hidingMatches(dom, row.nativeRow), blank ? [item.wrapper] : []);
+      dom.flushMutations();
+      assert.equal(item.wrapper.getAttribute(attr), blank ? "true" : null);
+      item.tab.setAttribute("aria-selected", "false");
+      dom.flushMutations();
+      assert.equal(item.wrapper.getAttribute(attr), "true");
+      dom.hiddenIds.clear();
+      dom.notify();
+      assert.equal(item.wrapper.getAttribute(attr), blank ? "true" : null);
+      dom.hiddenIds.add("hidden0");
+      dom.notify();
+      dom.doc.body.children = [];
+      dom.mutations.push({ type: "childList", target: dom.doc.body, removedNodes: [row.nativeRow] });
+      dom.flushMutations();
+      assert.equal(item.wrapper.getAttribute(attr), null, "Detached singleton markers are removed");
+      dom.doc.body.children = [row.nativeRow];
+      dom.mutations.push({ type: "childList", target: dom.doc.body, addedNodes: [row.nativeRow] });
+      dom.flushMutations();
+      assert.equal(item.wrapper.getAttribute(attr), "true");
+      cleanup();
+      assert.equal(item.wrapper.getAttribute(attr), null, "Dispose removes hidden-slot markers");
+      assert.ok(dom.mutationObservers.every((observer) => !observer.connected));
+      assert.equal(dom.frames.size, 0);
+    }
+  }
+  console.log("PASS Test 35: Singleton hidden/blank slots in all layouts survive missing siblings and clean up on select, unhide, replacement and dispose");
+}
+
+{
+  const dom = createTabWidthDom();
+  const row = dom.row({ hiddenCount: 1, railWidth: 100 });
+  const cleanup = dom.start();
+  assert.equal(dom.marker(row.tabs[0].tab), "160");
+  assert.equal(dom.marker(row.scroll, "scroll"), "true");
+  for (const { tab } of row.tabs) { tab.style = {}; tab.setAttribute("style", ""); }
+  dom.flushMutations();
+  assert.ok(row.tabs.every(({ tab }) => dom.marker(tab) === null), "Switching to native flex removes stale legacy widths");
+  assert.equal(dom.marker(row.scroll, "scroll"), null, "Switching to native flex removes stale scroll overrides");
+  assert.equal(dom.resizeObservers[0].targets.size, 0);
+  for (const value of ["auto", "100%", "calc(100px - 2px)"]) {
+    for (const { tab } of row.tabs) { tab.style.width = value; tab.setAttribute("style", `width: ${value}`); }
+    dom.flushMutations();
+    assert.ok(row.tabs.every(({ tab }) => dom.marker(tab) === null), `${value} is not a legacy fixed pixel width`);
+  }
+  for (const { tab } of row.tabs) { tab.style.width = "68px"; tab.setAttribute("style", "width: 68px"); }
+  dom.flushMutations();
+  assert.equal(dom.marker(row.tabs[0].tab), "160", "Legacy width correction resumes if fixed widths return");
+  cleanup();
+  console.log("PASS Test 36: Width overrides follow legacy fixed pixels and are removed when native flex takes over");
+}
+
+{
+  const dom = createTabWidthDom();
+  const row = dom.row({ layout: "flex", labels: [], hiddenCount: 1, auxiliary: false, inlineAdd: false });
+  const first = dom.start();
+  const firstAttr = `data-${dom.head.children[0].id}-hidden-slot`;
+  const second = dom.start();
+  const secondAttr = `data-${dom.head.children[1].id}-hidden-slot`;
+  const item = row.tabs[0];
+  assert.equal(item.wrapper.getAttribute(firstAttr), "true");
+  assert.equal(item.wrapper.getAttribute(secondAttr), "true");
+  first();
+  assert.equal(item.wrapper.getAttribute(firstAttr), null);
+  assert.equal(item.wrapper.getAttribute(secondAttr), "true", "One instance cannot clear another's singleton marker");
+  item.hover.appendChild(dom.element({ "data-testid": "workspace-new-tab-button" }));
+  assert.deepEqual(hidingMatches(dom, row.nativeRow), [], "Even a stale fallback marker cannot hide +");
+  dom.flushMutations();
+  assert.equal(item.wrapper.getAttribute(secondAttr), null, "The fallback stops marking a slot containing +");
+  second();
+  assert.equal(dom.head.children.length, 0);
+  assert.equal(dom.subscribers.size, 0);
+  assert.ok(dom.mutationObservers.every((observer) => !observer.connected));
+  console.log("PASS Test 37: Singleton fallback markers isolate plugin instances and protect + during DOM changes");
+}
+
+async function createSidebarNavigationFixture(tabs = [agentTab("visible"), agentTab("neighbor"), agentTab("primary")]) {
+  const workspaceId = "sidebar-navigation";
+  const dom = createMockDom(`/h/local/workspace/${workspaceId}`);
+  globalThis.window = dom.win;
+  globalThis.document = dom.doc;
+  const layout = createMockLayout(workspaceId, tabs);
+  const fixture = createMockClient({ layouts: new Map([[workspaceId, layout]]),
+    initialAgents: tabs.filter((tab) => tab.panelId === "paseo/agent").map((tab) => ({
+      id: tab.params.agentId, workspaceId, metadata: tab.id === "primary" ? hiddenMetadata : {},
+    })) });
+  const ctrl = new SafeTabsController(fixture.client);
+  await Promise.resolve();
+  assert.equal(ctrl.isSnapshotReady(), true);
+  const frames = new Map();
+  let nextFrame = 0;
+  dom.win.requestAnimationFrame = (fn) => { frames.set(++nextFrame, fn); return nextFrame; };
+  dom.win.cancelAnimationFrame = (id) => frames.delete(id);
+  const cleanupWeb = installWebTabProtection(ctrl, { formatReopenedToast: String });
+  const button = (label, { scopes = [], native = false } = {}) => {
+    const row = {
+      getAttribute: (name) => ({ role: "button", "aria-label": label,
+        "data-testid": native ? `sidebar-workspace-row-local:${workspaceId}` : undefined,
+        "aria-selected": native ? "true" : undefined })[name] ?? null,
+      closest(selector) {
+        if (selector.split(",").some((part) => scopes.includes(part.trim()))) return row;
+        if (selector === '[role="button"][aria-label]') return row;
+        if (native && selector === '[data-testid^="sidebar-workspace-row-"]') return row;
+        return null;
+      },
+    };
+    // Click the icon/text inside the Pressable to exercise ancestor resolution.
+    return { closest: (selector) => row.closest(selector) };
+  };
+  const press = (label, { events = ["pointerdown", "click"], ...options } = {}) => {
+    const target = button(label, options);
+    for (const event of events) {
+      assert.equal(dom.dispatchCapture(event, target).defaultPrevented, false, "Workspace navigation must still reach tree-sidebar");
+    }
+  };
+  const focusNextFrame = async () => {
+    dom.win.requestAnimationFrame(() => layout.focus("primary"));
+    for (const [id, fn] of [...frames]) { frames.delete(id); fn(); }
+    await Promise.resolve();
+  };
+  return { ...dom, ...fixture, workspaceId, layout, ctrl, button, press, focusNextFrame,
+    cleanup() {
+      cleanupWeb();
+      ctrl.dispose();
+      assert.equal(frames.size, 0);
+      assert.ok([...dom.windowCaptureListeners.values()].every((listeners) => listeners.length === 0));
+    } };
+}
+
+{
+  for (const label of ["Open 日常工作", "打开 日常工作", "日常工作 열기",
+    "Linked workspace 日常工作", "关联工作区 日常工作", "연결된 워크스페이스 日常工作"]) {
+    for (const events of [["pointerdown"], ["click"], ["pointerdown", "mousedown", "click"]]) {
+      const f = await createSidebarNavigationFixture();
+      try {
+        assert.equal(f.layout.get().focusedTabId, "visible");
+        f.press(label, { events });
+        await f.focusNextFrame();
+        assert.equal(f.ctrl.isHidden("primary"), true, `${label}: workspace navigation must keep the primary hidden`);
+        assert.equal(f.layout.get().focusedTabId, "visible", "Restore the baseline tab, not the nearer neighbor");
+        assert.deepEqual(f.metadataPatches, [], "Workspace navigation must never clear safeTabs.hidden");
+        await f.focusNextFrame();
+        assert.equal(f.ctrl.isHidden("primary"), true, "Repeated layout events inside the guard remain protected");
+        assert.equal(f.layout.get().focusedTabId, "visible");
+      } finally { f.cleanup(); }
+    }
+  }
+  console.log("PASS Test 38: External workspace and linked-workspace rows in all locales keep primary hidden and restore the baseline visible tab");
+}
+
+{
+  for (const label of ["Open conversation 1212-ClashVerge", "打开对话 1212-ClashVerge", "대화 1212-ClashVerge 열기",
+    "Open session 1212-ClashVerge", "打开会话 1212-ClashVerge", "Open session window 1212-ClashVerge", "打开会话窗口 1212-ClashVerge"]) {
+    const f = await createSidebarNavigationFixture();
+    try {
+      f.press("Open 日常工作");
+      f.press(label);
+      await f.focusNextFrame();
+      assert.equal(f.ctrl.isHidden("primary"), false, `${label}: explicit session navigation still reveals`);
+      assert.equal(f.layout.get().focusedTabId, "primary");
+      assert.deepEqual(f.metadataPatches, [{ agentId: "primary", patch: {
+        "safeTabs.hidden": null, "safeTabs.hiddenAt": null,
+      } }]);
+    } finally { f.cleanup(); }
+  }
+  console.log("PASS Test 39: Explicit conversation/session rows reveal hidden sessions, including immediately after workspace navigation");
+}
+
+{
+  for (const label of ["Open 日常工作", "打开 日常工作", "日常工作 열기"]) {
+    const f = await createSidebarNavigationFixture([blank, agentTab("primary")]);
+    try {
+      assert.equal(f.layout.get().focusedTabId, blankId);
+      f.press(label);
+      await f.focusNextFrame();
+      assert.equal(f.ctrl.isHidden("primary"), true);
+      assert.equal(f.layout.get().focusedTabId, blankId, "An all-hidden workspace stays on its placeholder");
+      assert.deepEqual(f.metadataPatches, []);
+    } finally { f.cleanup(); }
+  }
+  console.log("PASS Test 40: External workspace navigation keeps all-hidden workspaces focused on their blank placeholder");
+}
+
+{
+  for (const visible of [agentTab("visible"), fileTab]) {
+    const f = await createSidebarNavigationFixture([visible, agentTab("primary")]);
+    try {
+      assert.equal(await f.ctrl.handleSidebarWorkspaceClick(f.workspaceId, { wasAlreadyActive: true }), false);
+      f.press("Open 日常工作", { native: true });
+      assert.equal(f.ctrl.isHidden("primary"), true);
+      assert.equal(f.layout.get().focusedTabId, visible.id, "Native sidebar keeps the visible session or normal file focused");
+      assert.deepEqual(f.metadataPatches, []);
+    } finally { f.cleanup(); }
+  }
+  const empty = await createSidebarNavigationFixture([blank, agentTab("primary")]);
+  try {
+    empty.press("Open 日常工作", { native: true });
+    await Promise.resolve();
+    assert.equal(empty.ctrl.isHidden("primary"), false, "An active all-hidden workspace still supports quick restore");
+    assert.equal(empty.layout.get().focusedTabId, "primary");
+  } finally { empty.cleanup(); }
+  const closing = await createSidebarNavigationFixture([fileTab, agentTab("closing"), agentTab("primary")]);
+  try {
+    assert.equal(closing.ctrl.hideOrCloseTabsInScope(closing.workspaceId, "primary", "others"), true);
+    assert.equal(await closing.ctrl.handleSidebarWorkspaceClick(closing.workspaceId, { wasAlreadyActive: true }), true,
+      "A pending-close normal tab must not prevent restoring an otherwise all-hidden workspace");
+    assert.equal(closing.ctrl.isHidden("closing"), false);
+  } finally { closing.cleanup(); }
+  console.log("PASS Test 41: Native sidebar restores only when no visible nonblank tab remains, excluding pending closes");
+}
+
+{
+  for (const scopes of [['[data-testid="workspace-tabs-row"]'], ['[data-testid="workspace-tabs-scroll"]'],
+    ['[role="tab"]'], ['[role="tablist"]'], ['[role="dialog"]'], ['[role="menu"]'], ['[data-testid*="popover"]']]) {
+    const f = await createSidebarNavigationFixture();
+    try {
+      f.press("Open 日常工作");
+      f.press("Open 1212-ClashVerge", { scopes });
+      await f.focusNextFrame();
+      assert.equal(f.ctrl.isHidden("primary"), false, `${scopes}: explicit tab/popover actions bypass workspace protection`);
+    } finally { f.cleanup(); }
+  }
+  for (const entry of ["command-center", "showAgentWindow", "reopen-shortcut"]) {
+    const f = await createSidebarNavigationFixture();
+    try {
+      f.press("Open 日常工作");
+      if (entry === "command-center") {
+        f.dispatchCapture("keydown", f.button("Command Center"), { metaKey: true, key: "k", code: "KeyK" });
+        await f.focusNextFrame();
+      } else if (entry === "showAgentWindow") {
+        await f.ctrl.showAgentWindow({ workspaceId: f.workspaceId, agentId: "primary" });
+      } else {
+        f.dispatchCapture("keydown", f.button("Reopen"), { metaKey: true, shiftKey: true, key: "t", code: "KeyT" });
+        await sleep(0);
+      }
+      assert.equal(f.ctrl.isHidden("primary"), false, `${entry} must still reveal during a prior navigation guard`);
+      assert.equal(f.layout.get().focusedTabId, "primary");
+      assert.equal(f.metadataPatches.filter(({ patch }) => patch["safeTabs.hidden"] === null).length, 1);
+    } finally { f.cleanup(); }
+  }
+  console.log("PASS Test 42: Tabs, dialogs, menus, popovers, Command Center, direct restore and Cmd+Shift+T retain explicit reveal behavior");
+}
+
+{
+  const f = await createSidebarNavigationFixture();
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    f.press("Open 日常工作");
+    now += 599;
+    await f.focusNextFrame();
+    assert.equal(f.ctrl.isHidden("primary"), true, "The protection window covers delayed next-frame navigation");
+    assert.equal(f.layout.get().focusedTabId, "visible");
+    now += 1;
+    await f.focusNextFrame();
+    assert.equal(f.ctrl.isHidden("primary"), false, "The guard expires at 600ms and ordinary external focus can reveal again");
+  } finally { f.cleanup(); Date.now = realNow; }
+  console.log("PASS Test 43: External workspace navigation protection expires after 600ms without an extra timer");
+}
+
+{
+  const overlay = await createSidebarNavigationFixture([
+    agentTab("visible"), agentTab("previous-overlay", null), agentTab("primary", null),
+  ]);
+  try {
+    const { get, focus } = overlay.layout;
+    let focusedTabId = "previous-overlay";
+    overlay.layout.get = () => ({ ...get(), focusedTabId,
+      panes: [{ id: "main", kind: "main", tabIds: ["visible"], activeTabId: "visible" }] });
+    overlay.layout.focus = (id) => { focusedTabId = id; focus(id); };
+    overlay.layout.focus("previous-overlay");
+    overlay.press("Open 日常工作");
+    await overlay.focusNextFrame();
+    assert.equal(overlay.ctrl.isHidden("primary"), true);
+    assert.equal(overlay.layout.get().focusedTabId, "previous-overlay",
+      "Global focus restores baseline.focusedTabId instead of a different active pane tab");
+    assert.deepEqual(overlay.metadataPatches, []);
+  } finally { overlay.cleanup(); }
+  const removed = await createSidebarNavigationFixture();
+  try {
+    const { get } = removed.layout;
+    removed.press("打开 日常工作");
+    removed.layout.get = () => {
+      const state = get();
+      return { ...state, tabs: state.tabs.filter((tab) => tab.id !== "visible"),
+        panes: state.panes.map((pane) => ({ ...pane, tabIds: pane.tabIds.filter((id) => id !== "visible") })) };
+    };
+    await removed.focusNextFrame();
+    assert.equal(removed.ctrl.isHidden("primary"), true);
+    assert.equal(removed.layout.get().focusedTabId, "neighbor", "A removed baseline tab falls back to a remaining visible sibling");
+    assert.deepEqual(removed.metadataPatches, []);
+  } finally { removed.cleanup(); }
+  console.log("PASS Test 44: Focus recovery respects global overlay baselines and safely falls back when the previous tab disappears");
+}
+
+{
+  const workspaceId = "sidebar-explorer";
+  const explorerTabs = ["files", "changes_tree"].map((id) => ({
+    id, paneId: "explorer", panelId: `paseo/${id}`, params: {},
+  }));
+  const explorer = { id: "explorer", kind: "explorer", tabIds: ["files", "changes_tree"], activeTabId: "files" };
+  for (const includePane of [true, false]) {
+    for (const visible of [null, agentTab("visible"), fileTab, { ...fileTab, paneId: null }]) {
+      const layout = createMockLayout(workspaceId, [blank, agentTab("older"), agentTab("recent")]);
+      const { get } = layout;
+      layout.get = () => {
+        const state = get();
+        const main = state.panes[0];
+        if (visible?.paneId === main.id) main.tabIds.push(visible.id);
+        return { ...state, panes: includePane ? [main, explorer] : [main],
+          tabs: [...state.tabs, ...explorerTabs, ...(visible ? [visible] : [])] };
+      };
+      const fixture = createMockClient({ layouts: new Map([[workspaceId, layout]]), initialAgents: [
+        { id: "older", workspaceId, metadata: hiddenMetadata },
+        { id: "recent", workspaceId, metadata: { ...hiddenMetadata, "safeTabs.hiddenAt": 456 } },
+        { id: "visible", workspaceId, metadata: {} },
+      ] });
+      const ctrl = new SafeTabsController(fixture.client);
+      try {
+        await Promise.resolve();
+        assert.equal(layout.get().focusedTabId, blankId);
+        assert.equal(await ctrl.handleSidebarWorkspaceClick(workspaceId, { wasAlreadyActive: true }), !visible,
+          `Explorer pane listed=${includePane}, visible=${visible?.id ?? "none"}`);
+        assert.equal(ctrl.isHidden("older"), true);
+        assert.equal(ctrl.isHidden("recent"), Boolean(visible));
+        assert.equal(layout.get().focusedTabId, visible ? blankId : "recent");
+      } finally { ctrl.dispose(); }
+    }
+  }
+  console.log("PASS Test 45: Explorer tabs never block quick restore, while main tabs and top-level sheets do");
+}
+
+{
+  const dom = createTabWidthDom();
+  const pair = dom.row({ layout: "flex", hiddenCount: 6, railWidth: 900, slotMaxWidth: "112px" });
+  const ten = dom.row({ layout: "flex", labels: Array(10).fill(300), hiddenCount: 6, slotMaxWidth: "80px" });
+  Object.assign(ten.content.computed, { paddingLeft: "4px", paddingRight: "4px" });
+  ten.addSlot.computed.marginRight = "2px";
+  for (const { wrapper, tab } of ten.tabs) {
+    wrapper.style.maxWidth = "80px";
+    tab.computed.marginLeft = "10px"; // Internal spacing is already inside the flex item.
+  }
+  const twenty = dom.row({ layout: "flex", labels: Array(20).fill(300), hiddenCount: 6, slotMaxWidth: "56px" });
+  const native = dom.row({ layout: "flex", hiddenCount: 0, slotMaxWidth: "112px" });
+  const fallback = dom.row({ layout: "overflow", fallback: true, hiddenCount: 20 });
+  const cleanup = dom.start();
+  const style = dom.head.children[0];
+  const slotAttr = `data-${style.id}-slot-max-width`;
+  const scrollAttr = `data-${style.id}-scroll`;
+  const cap = ({ wrapper }) => wrapper.getAttribute(slotAttr);
+  assert.deepEqual(pair.tabs.map(cap), ["160", "160", ...Array(6).fill(null)]);
+  assert.deepEqual(hidingMatches(dom, pair.nativeRow), pair.tabs.slice(2).map(({ wrapper }) => wrapper));
+  assert.deepEqual(ten.tabs.map(cap), [...Array(10).fill("87"), ...Array(6).fill(null)],
+    "floor((964 - 8 padding - 38 inline button - 40 slot margins) / 10)");
+  assert.deepEqual(twenty.tabs.map(cap), [...Array(20).fill("160"), ...Array(6).fill(null)]);
+  assert.equal(dom.marker(twenty.scroll, "scroll"), "true");
+  assert.ok(style.textContent.includes(`[${slotAttr}="160"] { max-width: 160px !important; }`));
+  assert.ok(style.textContent.includes(`[${slotAttr}="87"] { max-width: 87px !important; }`));
+  assert.ok(style.textContent.includes(`[${scrollAttr}] [${slotAttr}] { flex-shrink: 0 !important; }`));
+  assert.ok(style.textContent.includes(`[${scrollAttr}] { overflow-x: auto !important; touch-action: pan-x !important; }`));
+  for (const row of [pair, ten, twenty, native, fallback]) {
+    assert.ok(row.tabs.every(({ tab, slot }) => dom.marker(tab) === null && tab.style.width === undefined &&
+      tab.getAttribute(slotAttr) === null && slot.getAttribute(slotAttr) === null));
+    if (row !== twenty) assert.equal(dom.marker(row.scroll, "scroll"), null);
+  }
+  assert.ok(native.tabs.every((item) => cap(item) === null));
+  assert.equal(dom.resizeObservers[0].targets.has(native.rail), false);
+  assert.ok(fallback.tabs.every((item) => cap(item) === null), "A roomy native fallback already allows 160px");
+  assert.equal(dom.mutationObservers[0].options.attributeFilter.includes(slotAttr), false);
+  dom.flushMutations();
+  assert.equal(dom.stats.mutationCallbacks, 0);
+  // Like getComputedStyle in Electron, expose the plugin's !important cap while marked.
+  const computed = dom.win.getComputedStyle;
+  dom.win.getComputedStyle = (el) => {
+    const applied = el.getAttribute(slotAttr);
+    return applied ? { ...computed(el), maxWidth: `${applied}px` } : computed(el);
+  };
+  dom.notify();
+  assert.equal(cap(pair.tabs[0]), "160", "Repeated sync must read the native 112px limit");
+  assert.equal(dom.stats.mutationCallbacks, 0);
+  pair.tabs[0].wrapper.computed.maxWidth = "160px";
+  pair.tabs[0].wrapper.setAttribute("class", "native-wide");
+  dom.flushMutations();
+  assert.equal(cap(pair.tabs[0]), null, "Release a class-based cap once the native limit matches");
+  assert.equal(cap(pair.tabs[1]), "160");
+  ten.rail.clientWidth = 886;
+  dom.resizeObservers[0].callback();
+  dom.flushFrames();
+  assert.ok(ten.tabs.every((item) => cap(item) === null), "Native 80px already matches the new budget");
+  twenty.rail.clientWidth = 2000;
+  dom.resizeObservers[0].callback();
+  dom.flushFrames();
+  assert.equal(dom.marker(twenty.scroll, "scroll"), null);
+  assert.equal(cap(twenty.tabs[0]), "94");
+  dom.hiddenIds.clear();
+  dom.notify();
+  assert.ok([...pair.tabs, ...twenty.tabs].every((item) => cap(item) === null));
+  dom.hiddenIds.add("hidden0");
+  twenty.rail.clientWidth = 964;
+  dom.notify();
+  assert.equal(cap(twenty.tabs[0]), "160");
+  assert.equal(twenty.scroll.getAttribute(scrollAttr), "true");
+  cleanup();
+  assert.equal(twenty.scroll.getAttribute(scrollAttr), null);
+  assert.ok([...pair.tabs, ...ten.tabs, ...twenty.tabs, ...fallback.tabs].every((item) => cap(item) === null));
+  assert.equal(dom.head.children.length, 0);
+  console.log("PASS Test 46: Flex slot caps use only visible tabs and release stale width and scrolling markers");
+}
+
+{
+  const fit = { maxWidth: 160, requiresHorizontalScroll: false };
+  const overflow = { maxWidth: 160, requiresHorizontalScroll: true };
+  for (const count of [0, -1, NaN]) assert.deepEqual(computeVisibleFlexSlotMaxWidth(count, 0), fit);
+  for (const width of [NaN, -1, 127.99]) assert.deepEqual(computeVisibleFlexSlotMaxWidth(2, width), overflow);
+  assert.deepEqual(computeVisibleFlexSlotMaxWidth(2, 128), { maxWidth: 64, requiresHorizontalScroll: false });
+  assert.deepEqual(computeVisibleFlexSlotMaxWidth(10, 889), { maxWidth: 88, requiresHorizontalScroll: false });
+  assert.deepEqual(computeVisibleFlexSlotMaxWidth(2, 900), fit);
+  console.log("PASS Test 47: Flex slot caps respect pixel rounding, the 64px boundary and invalid inputs");
 }
 
 console.log("\nALL REGRESSION TESTS PASSED!");

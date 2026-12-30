@@ -1,7 +1,7 @@
 import { Platform } from "react-native";
 import { PASEO_AGENT_PANEL_ID, QUALIFIED_BLANK_PANEL_ID } from "../shared/constants";
 import type { SafeTabsController, TabCloseScope } from "./controller";
-import { computeVisibleTabWidths } from "./tab-widths";
+import { computeVisibleFlexSlotMaxWidth, computeVisibleTabWidths } from "./tab-widths";
 
 interface DomRect {
   readonly width: number;
@@ -168,51 +168,102 @@ function escapeTestIdValue(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_:-]/g, "\\$&");
 }
 
-function buildStyleSheet(hiddenIds: ReadonlySet<string>): string {
-  const rules: string[] = [
-    `[data-testid="workspace-tabs-scroll"] > div > *:has([data-testid="${BLANK_TAB_TEST_ID}"]) { display: none !important; }`,
-  ];
+function buildStyleSheet(hiddenIds: ReadonlySet<string>, hiddenAttr: string): string {
+  const targets = [`[data-testid="${BLANK_TAB_TEST_ID}"]`];
   for (const id of hiddenIds) {
     const escaped = escapeTestIdValue(id);
-    rules.push(
-      `[data-testid="workspace-tabs-scroll"] > div > *:has([data-testid="${AGENT_TAB_PREFIX}${escaped}"]:not([aria-selected="true"])) { display: none !important; }`,
-    );
+    targets.push(`[data-testid="${AGENT_TAB_PREFIX}${escaped}"]:not([aria-selected="true"])`);
   }
-  return rules.join("\n");
+  return targets.map((target) => {
+    const slot = `*:not(:only-child):not(:has(${NEW_TAB_SELECTOR})):has(${target})`;
+    // Only traverse single-child wrappers. A SortableList with multiple items
+    // must never be mistaken for a slot in the overflow ScrollView.
+    const selectors = [
+      `${TABS_SCROLL_SELECTOR} > ${slot}`,
+      `${TABS_SCROLL_SELECTOR} > div:only-child > ${slot}`,
+      `${TABS_SCROLL_SELECTOR} > div:only-child > div:only-child > ${slot}`,
+      `[${hiddenAttr}]:not(:has(${NEW_TAB_SELECTOR})):has(${target})`,
+    ];
+    return `${selectors.join(",\n")} { display: none !important; }`;
+  }).join("\n");
 }
 
 const TABS_SCROLL_SELECTOR = '[data-testid="workspace-tabs-scroll"]';
 const TABS_ROW_SELECTOR = '[data-testid="workspace-tabs-row"]';
+const NEW_TAB_SELECTOR = '[data-testid="workspace-new-tab-button"]';
 // aria-selected excludes context menus, tooltips and modified-dot test IDs.
 const TAB_SELECTOR = '[data-testid^="workspace-tab-"][aria-selected]';
 
-function tabWidthStyleSheet(widthAttr: string, scrollAttr: string): string {
+function isExternalWorkspaceRowPress(event: DomEvent): boolean {
+  if (event.button !== undefined && event.button !== 0) return false;
+  if (event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) return false;
+  const el = event.target as DomElement | null;
+  if (!el || typeof el.closest !== "function") return false;
+  if (el.closest(`${TABS_ROW_SELECTOR}, ${TABS_SCROLL_SELECTOR}, [role="tab"], [role="tablist"], [role="dialog"], [role="menu"], [data-testid*="popover"]`)) return false;
+  const row = el.closest('[role="button"][aria-label]');
+  if (!row || row.closest(SIDEBAR_ROW_SELECTOR)) return false;
+  const label = row.getAttribute("aria-label")?.trim() ?? "";
+  if (/^Open (conversation|session)\b/i.test(label) || /^打开(对话|会话)/.test(label) || /^대화\s/.test(label)) return false;
+  return /^Open /i.test(label) || /^打开 /.test(label) || /\s열기$/.test(label) ||
+    /^(Linked workspace|关联工作区|연결된 워크스페이스) /i.test(label);
+}
+
+function directChild(el: DomElement, parent: DomElement): DomElement | null {
+  let child: DomElement | null = el;
+  while (child && child.parentElement !== parent) child = child.parentElement;
+  return child;
+}
+
+function resolveTabListContainer(scroll: DomElement): DomElement {
+  let container = scroll;
+  while (container.children.length === 1) {
+    const child = container.children[0];
+    if (child.getAttribute("aria-selected") !== null) break;
+    const tabs = Array.from(child.querySelectorAll(TAB_SELECTOR));
+    if (tabs.length === 0) break;
+    if (tabs.length === 1 && child.querySelectorAll(NEW_TAB_SELECTOR).length === 0) {
+      const style = window.getComputedStyle?.(child) ?? child.style;
+      // Both SortableInlineList and SortableList transform the outer item.
+      // The new flex item also has explicit min/max bounds. Stop before this
+      // slot even when it is the only tab and liveRegion/footer are absent.
+      if (style.transform && style.transform !== "none" ||
+        Number.parseFloat(style.minWidth) > 0 && Number.parseFloat(style.maxWidth) > 0 ||
+        tabs[0].parentElement === child) break;
+    }
+    container = child;
+  }
+  return container;
+}
+
+function tabWidthStyleSheet(widthAttr: string, slotMaxWidthAttr: string, scrollAttr: string): string {
   return Array.from({ length: 97 }, (_, index) => {
     const width = index + 64;
-    return `[${widthAttr}="${width}"] { min-width: ${width}px !important; width: ${width}px !important; max-width: ${width}px !important; }`;
-  }).join("\n") + `\n[${scrollAttr}] { overflow-x: auto !important; touch-action: pan-x !important; }`;
+    return `[${widthAttr}="${width}"] { min-width: ${width}px !important; width: ${width}px !important; max-width: ${width}px !important; }\n` +
+      `[${slotMaxWidthAttr}="${width}"] { max-width: ${width}px !important; }`;
+  }).join("\n") + `\n[${scrollAttr}] { overflow-x: auto !important; touch-action: pan-x !important; }\n` +
+    `[${scrollAttr}] [${slotMaxWidthAttr}] { flex-shrink: 0 !important; }`;
 }
 
 function installVisibleTabWidths(
   controller: SafeTabsController,
   widthAttr: string,
+  slotMaxWidthAttr: string,
   scrollAttr: string,
+  hiddenAttr: string,
 ): { sync(): void; dispose(): void } {
   const marked = new Set<DomElement>();
+  const markedSlots = new Set<DomElement>();
   const scrolling = new Set<DomElement>();
+  const hiddenSlots = new Set<DomElement>();
   const observed = new Set<DomElement>();
   let disposed = false;
   let frame: number | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   const styles = (el: DomElement) => window.getComputedStyle?.(el);
+  const isPixelWidth = (value: string | undefined) => /^\d+(?:\.\d+)?px$/.test(value ?? "");
   const px = (value: string | undefined) => Number.parseFloat(value ?? "") || 0;
   const width = (el: DomElement) => el.getBoundingClientRect().width;
   const outerWidth = (el: DomElement) => width(el) + px(styles(el)?.marginLeft) + px(styles(el)?.marginRight);
-  const directChild = (el: DomElement, parent: DomElement): DomElement | null => {
-    let child: DomElement | null = el;
-    while (child && child.parentElement !== parent) child = child.parentElement;
-    return child;
-  };
   const setMarker = (el: DomElement, attr: string, value: string) => {
     if (el.getAttribute(attr) !== value) el.setAttribute(attr, value);
   };
@@ -225,9 +276,15 @@ function installVisibleTabWidths(
   const sync = () => {
     if (disposed) return;
     const nextMarked = new Set<DomElement>();
+    const nextMarkedSlots = new Set<DomElement>();
     const nextScrolling = new Set<DomElement>();
+    const nextHiddenSlots = new Set<DomElement>();
     const nextObserved = new Set<DomElement>();
     const hiddenIds = controller.getHiddenIds();
+    // Read native class-based limits without our own !important rule masking them.
+    for (const slot of markedSlots) {
+      if (!isPixelWidth(slot.style.maxWidth)) slot.removeAttribute(slotMaxWidthAttr);
+    }
     for (const scroll of Array.from(document.querySelectorAll(TABS_SCROLL_SELECTOR))) {
       const tabs = Array.from(scroll.querySelectorAll(TAB_SELECTOR));
       const hidden = (tab: DomElement) => {
@@ -238,17 +295,61 @@ function installVisibleTabWidths(
         );
       };
       if (!tabs.some(hidden)) continue;
-      const viewport = scroll.parentElement;
-      const content = scroll.children[0];
-      const row = scroll.closest(TABS_ROW_SELECTOR);
-      if (!viewport || !content || !row) continue;
-      nextObserved.add(viewport);
-      // The fit-content ScrollView's own width is already compressed. Its flex:1
-      // parent is the available rail, excluding Paseo's external toolbar actions.
-      const viewportWidth = viewport.clientWidth;
-      if (!(viewportWidth > 0)) continue;
+      const content = resolveTabListContainer(scroll);
+      // CSS's :not(:only-child) guards deliberately exclude singleton slots.
+      // Mark only the resolved item, never a wrapper containing the + button.
+      if (content.children.length === 1) {
+        const slot = directChild(tabs.find(hidden)!, content);
+        if (slot && slot.querySelectorAll(TAB_SELECTOR).length === 1 &&
+          slot.querySelectorAll(NEW_TAB_SELECTOR).length === 0) {
+          setMarker(slot, hiddenAttr, "true");
+          nextHiddenSlots.add(slot);
+        }
+      }
       const visible = tabs.filter((tab) => !hidden(tab) && tab.getClientRects().length > 0);
       if (visible.length === 0) continue;
+      const viewport = scroll.parentElement;
+      const row = scroll.closest(TABS_ROW_SELECTOR);
+      if (!viewport || !row) continue;
+      // The fit-content ScrollView can already be compressed. Its flex:1
+      // parent excludes Paseo's external toolbar actions.
+      const viewportWidth = viewport.clientWidth;
+      const contentStyle = styles(content);
+      let reserved = px(contentStyle?.paddingLeft) + px(contentStyle?.paddingRight);
+      const addButton = content.querySelectorAll(NEW_TAB_SELECTOR)[0];
+      const addSlot = addButton && directChild(addButton, content);
+      if (addSlot) reserved += outerWidth(addSlot);
+      if (!visible.every((tab) => isPixelWidth(tab.style.width))) {
+        // Paseo 0.23.2 reserves close-button space inside the tab. Only the
+        // outer Animated.View may be resized, never the tab or its children.
+        const slots = new Map<DomElement, number>();
+        for (const tab of visible) {
+          const slot = directChild(tab, content);
+          if (!slot || slot === tab || isPixelWidth(tab.style.width)) break;
+          const style = styles(slot);
+          const limit = isPixelWidth(slot.style.maxWidth) ? slot.style.maxWidth : style?.maxWidth;
+          const maxWidth = px(limit);
+          if (!isPixelWidth(limit) || maxWidth <= 0 || maxWidth > 160) break;
+          reserved += px(style?.marginLeft) + px(style?.marginRight);
+          slots.set(slot, maxWidth);
+        }
+        if (slots.size !== visible.length) continue;
+        nextObserved.add(viewport);
+        if (!(viewportWidth > 0)) continue;
+        const layout = computeVisibleFlexSlotMaxWidth(slots.size, viewportWidth - reserved);
+        for (const [slot, maxWidth] of slots) {
+          if (!layout.requiresHorizontalScroll && maxWidth === layout.maxWidth) continue;
+          setMarker(slot, slotMaxWidthAttr, String(layout.maxWidth));
+          nextMarkedSlots.add(slot);
+        }
+        if (layout.requiresHorizontalScroll) {
+          setMarker(scroll, scrollAttr, "true");
+          nextScrolling.add(scroll);
+        }
+        continue;
+      }
+      nextObserved.add(viewport);
+      if (!(viewportWidth > 0)) continue;
       const measurementLayer = Array.from(row.children).find((child) => {
         const style = styles(child);
         // accessibilityElementsHidden is not forwarded as aria-hidden by RN Web.
@@ -275,11 +376,6 @@ function installVisibleTabWidths(
         }
         return naturalWidth + (tab.querySelectorAll('[data-testid^="workspace-tab-modified-"]').length ? 12 : 0);
       });
-      const contentStyle = styles(content);
-      let reserved = px(contentStyle?.paddingLeft) + px(contentStyle?.paddingRight);
-      const addButton = scroll.querySelectorAll('[data-testid="workspace-new-tab-button"]')[0];
-      const addSlot = addButton && directChild(addButton, content);
-      if (addSlot) reserved += outerWidth(addSlot);
       for (const tab of visible) {
         const slot = directChild(tab, content);
         for (let el: DomElement | null = tab; el && el !== content; el = el.parentElement) {
@@ -299,7 +395,9 @@ function installVisibleTabWidths(
       }
     }
     clearStale(marked, nextMarked, widthAttr);
+    clearStale(markedSlots, nextMarkedSlots, slotMaxWidthAttr);
     clearStale(scrolling, nextScrolling, scrollAttr);
+    clearStale(hiddenSlots, nextHiddenSlots, hiddenAttr);
     for (const el of observed) if (!nextObserved.has(el)) resizeObserver?.unobserve(el);
     for (const el of nextObserved) if (!observed.has(el)) resizeObserver?.observe(el);
     observed.clear();
@@ -315,7 +413,7 @@ function installVisibleTabWidths(
     }
   };
   const resizeObserver = window.ResizeObserver ? new window.ResizeObserver(schedule) : null;
-  // Our width/scroll attributes are deliberately absent. React's inline width,
+  // All instance markers are deliberately absent. React's inline width,
   // title, selection, DOM replacement and theme changes still trigger a pass.
   const containsRow = (node: DomElement) => node.getAttribute?.("data-testid") === "workspace-tabs-row" ||
     Boolean(node.querySelectorAll?.(TABS_ROW_SELECTOR).length);
@@ -342,7 +440,9 @@ function installVisibleTabWidths(
       if (frame !== null) window.cancelAnimationFrame?.(frame);
       if (timer !== null) clearTimeout(timer);
       clearStale(marked, new Set(), widthAttr);
+      clearStale(markedSlots, new Set(), slotMaxWidthAttr);
       clearStale(scrolling, new Set(), scrollAttr);
+      clearStale(hiddenSlots, new Set(), hiddenAttr);
       observed.clear();
     },
   };
@@ -667,10 +767,12 @@ export function installWebTabProtection(
 
   const instanceStyleId = `paseo-safe-tabs-style-${nextStyleInstanceId++}`;
   const widthAttr = `data-${instanceStyleId}-width`;
+  const slotMaxWidthAttr = `data-${instanceStyleId}-slot-max-width`;
   const scrollAttr = `data-${instanceStyleId}-scroll`;
-  const widthStyles = tabWidthStyleSheet(widthAttr, scrollAttr);
+  const hiddenAttr = `data-${instanceStyleId}-hidden-slot`;
+  const widthStyles = tabWidthStyleSheet(widthAttr, slotMaxWidthAttr, scrollAttr);
   let styleElement: DomElement | null = null;
-  const tabWidths = installVisibleTabWidths(controller, widthAttr, scrollAttr);
+  const tabWidths = installVisibleTabWidths(controller, widthAttr, slotMaxWidthAttr, scrollAttr, hiddenAttr);
 
   const ensureStyleElement = (): DomElement => {
     if (styleElement && styleElement.parentElement) return styleElement;
@@ -689,7 +791,7 @@ export function installWebTabProtection(
 
   const syncStyles = () => {
     const style = ensureStyleElement();
-    const text = `${buildStyleSheet(controller.getHiddenIds())}\n${widthStyles}`;
+    const text = `${buildStyleSheet(controller.getHiddenIds(), hiddenAttr)}\n${widthStyles}`;
     if (style.textContent !== text) style.textContent = text;
     tabWidths.sync();
   };
@@ -717,6 +819,11 @@ export function installWebTabProtection(
   // Paseo commits sidebar navigation on pointer down, so the route and row selection already
   // point at the clicked workspace by the time `click` fires. Snapshot them before that.
   let sidebarPress: { workspaceId: string; wasAlreadyActive: boolean } | null = null;
+
+  const noteNavigationIntent = (event: DomEvent) => {
+    if (isExternalWorkspaceRowPress(event)) controller.noteExternalWorkspaceNavigation();
+    else controller.clearExternalWorkspaceNavigation();
+  };
 
   const resolveSidebarRowPress = (
     event: DomEvent,
@@ -748,6 +855,7 @@ export function installWebTabProtection(
   };
 
   const handlePressStart = (event: DomEvent) => {
+    noteNavigationIntent(event);
     const intent = resolveCloseInterceptionIntent(event, controller);
     if (intent) {
       swallowEvent(event);
@@ -777,6 +885,7 @@ export function installWebTabProtection(
   };
 
   const handleClick = (event: DomEvent) => {
+    noteNavigationIntent(event);
     const intent = resolveCloseInterceptionIntent(event, controller);
     if (intent) {
       swallowEvent(event);
@@ -811,6 +920,9 @@ export function installWebTabProtection(
 
   const handleKeyDown = (event: DomEvent) => {
     if (event.isComposing || event.repeat) return;
+    // A new explicit navigation must not inherit a prior workspace-row guard.
+    if (event.key === "Enter" || event.key === " ") noteNavigationIntent(event);
+    else if (!["Meta", "Control", "Alt", "Shift"].includes(event.key ?? "")) controller.clearExternalWorkspaceNavigation();
 
     if (
       !event.metaKey &&

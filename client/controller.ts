@@ -25,6 +25,7 @@ import {
   resolveAgentVisibility,
   tabAgentId,
   type AgentVisibility,
+  type LayoutFocusSnapshot,
   type ReconcileTrigger,
   type WorkspaceSyncState,
 } from "./layout-policy";
@@ -54,6 +55,7 @@ interface PendingOverride {
 const OVERRIDE_ECHO_TTL_MS = 8_000;
 const JUST_HIDDEN_GUARD_MS = 400;
 const CLOSING_TAB_TTL_MS = 600;
+const EXTERNAL_WORKSPACE_NAVIGATION_GUARD_MS = 600;
 
 function readMetadataHiddenAt(
   metadata: Readonly<Record<string, JsonValue>> | null | undefined,
@@ -170,6 +172,7 @@ export class SafeTabsController {
   private hiddenSnapshot: ReadonlySet<string> = new Set();
   private revision = 0;
   private stopped = false;
+  private externalWorkspaceNavigationUntil = 0;
 
   constructor(client: PluginClientContext) {
     this.client = client;
@@ -293,6 +296,15 @@ export class SafeTabsController {
     options: { wasAlreadyActive: boolean },
   ): Promise<boolean> {
     if (!options.wasAlreadyActive) return false;
+    const state = this.availableLayout(workspaceId)?.get();
+    const mainPaneIds = new Set(state?.panes.filter((pane) => pane.kind === "main").map((pane) => pane.id));
+    if (state?.tabs.some((tab) => {
+      // Explorer tabs can outlive their pane in the layout snapshot.
+      if (tab.paneId !== null && !mainPaneIds.has(tab.paneId)) return false;
+      if (tab.panelId === QUALIFIED_BLANK_PANEL_ID || this.isTabPendingClose(workspaceId, tab.id)) return false;
+      const id = tabAgentId(tab);
+      return id === null || this.resolveVisibility(id).kind === "visible";
+    })) return false;
 
     const hidden = this.hiddenWorkspaceSessions(workspaceId);
     hidden.sort((a, b) => this.resolveHiddenAt(b) - this.resolveHiddenAt(a));
@@ -317,6 +329,14 @@ export class SafeTabsController {
 
     await this.showAgentWindow({ workspaceId, agentId: targetId });
     return true;
+  }
+
+  noteExternalWorkspaceNavigation(): void {
+    if (!this.stopped) this.externalWorkspaceNavigationUntil = Date.now() + EXTERNAL_WORKSPACE_NAVIGATION_GUARD_MS;
+  }
+
+  clearExternalWorkspaceNavigation(): void {
+    this.externalWorkspaceNavigationUntil = 0;
   }
 
   availableLayout(workspaceId: string): PluginWorkspaceLayout | null {
@@ -724,6 +744,7 @@ export class SafeTabsController {
 
   dispose(): void {
     this.stopped = true;
+    this.clearExternalWorkspaceNavigation();
     this.lifetime.abort();
     this.clearOverrideSweepTimer();
     for (const timer of this.postHideGuardTimers.values()) {
@@ -803,7 +824,7 @@ export class SafeTabsController {
   private defocusHiddenAgentTabs(
     layout: PluginWorkspaceLayout,
     closingAgentIds: ReadonlySet<string>,
-    options?: { paneHint?: string | null; closingTabIds?: ReadonlySet<string> },
+    options?: { paneHint?: string | null; closingTabIds?: ReadonlySet<string>; baseline?: LayoutFocusSnapshot },
   ): boolean {
     const state = layout.get();
     const closingTab = (tab: PluginLayoutTab) => {
@@ -821,7 +842,10 @@ export class SafeTabsController {
     };
 
     const moveFocus = (paneId: string | null, tabs: readonly PluginLayoutTab[], anchor: number) => {
-      const sibling = pickVisibleSiblingTab({ orderedTabs: tabs, anchorIndex: anchor, isVisibleCandidate: visible });
+      const previousIds = [paneId ? options?.baseline?.panes.get(paneId)?.activeTabId : null,
+        options?.baseline?.focusedTabId];
+      const previous = previousIds.map((id) => tabs.find((tab) => tab.id === id && visible(tab))).find(Boolean);
+      const sibling = previous ?? pickVisibleSiblingTab({ orderedTabs: tabs, anchorIndex: anchor, isVisibleCandidate: visible });
       const target = sibling ?? tabs.find((tab) => tab.panelId === QUALIFIED_BLANK_PANEL_ID && !closingTab(tab));
       if (target) {
         runSafeLayoutAction("focus-sibling-tab", () => layout.focus(target.id));
@@ -862,7 +886,10 @@ export class SafeTabsController {
       const paneId = focused.paneId ?? options?.paneHint ?? after.focusedPaneId;
       const pane = after.panes.find((candidate) => candidate.id === paneId);
       const active = after.tabs.find((tab) => tab.id === pane?.activeTabId);
-      if (active && (visible(active) || (active.panelId === QUALIFIED_BLANK_PANEL_ID && !closingTab(active)))) {
+      const previous = after.tabs.find((tab) => tab.id === options?.baseline?.focusedTabId && visible(tab));
+      if (previous) {
+        runSafeLayoutAction("focus-previous-tab", () => layout.focus(previous.id));
+      } else if (active && (visible(active) || (active.panelId === QUALIFIED_BLANK_PANEL_ID && !closingTab(active)))) {
         runSafeLayoutAction("focus-active-tab", () => layout.focus(active.id));
       } else if (!pane || active?.id !== focused.id) {
         const siblings = after.tabs.filter((tab) => tab.paneId === paneId);
@@ -1036,11 +1063,14 @@ export class SafeTabsController {
     for (const tabId of entry.placeholderBlankTabIds) {
       if (!state.tabs.some((tab) => tab.id === tabId)) entry.placeholderBlankTabIds.delete(tabId);
     }
+    const isExternalWorkspaceNavigation = Date.now() < this.externalWorkspaceNavigationUntil;
+    const baseline = entry.syncState.kind === "synced" ? entry.syncState.baseline : undefined;
     const plan = planWorkspaceReconcile({
       layoutState: state,
       snapshotReady: this.snapshotReady,
       syncState: entry.syncState,
       trigger,
+      isExternalWorkspaceNavigation,
       getAgentVisibility: (id) => this.resolveVisibility(id),
       isWithinPostHideGuard: (id) => this.isWithinPostHideGuard(id),
       isTabPendingClose: (id) => this.isTabPendingClose(workspaceId, id),
@@ -1052,7 +1082,9 @@ export class SafeTabsController {
     this.suppressLayoutReconcileDepth += 1;
     try {
       for (const agentId of plan.revealAgentIds) void this.showAgentWindow({ workspaceId, agentId });
-      if (plan.defocusAgentIds.length) this.defocusHiddenAgentTabs(layout, new Set(plan.defocusAgentIds));
+      if (plan.defocusAgentIds.length) this.defocusHiddenAgentTabs(layout, new Set(plan.defocusAgentIds), {
+        baseline: isExternalWorkspaceNavigation ? baseline : undefined,
+      });
       this.closeBlankPlaceholderTabs(layout, plan.blankResolutions);
     } finally {
       this.suppressLayoutReconcileDepth -= 1;
